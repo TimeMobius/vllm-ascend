@@ -354,6 +354,23 @@ def _rwkv7_recurrent_scan_varlen(
     final_states: list[torch.Tensor] = []
     num_sequences = query_start_loc.numel() - 1
 
+    if num_sequences == 1:
+        # Single-sequence fast path: a lone request spans the whole batch, so
+        # ``query_start_loc`` is ``[0, T]`` and the per-sequence loop below
+        # would only re-read those two values through ``.item()`` -- a host
+        # synchronisation that is illegal inside cudagraph capture (and pure
+        # overhead outside it). Run the scan directly instead.
+        seq_output, seq_final_state = _rwkv7_recurrent_scan(
+            r,
+            w,
+            k,
+            v,
+            kk,
+            a,
+            None if initial_state is None else initial_state[0],
+        )
+        return seq_output, seq_final_state.unsqueeze(0)
+
     for seq_idx in range(num_sequences):
         start = int(query_start_loc[seq_idx].item())
         end = int(query_start_loc[seq_idx + 1].item())
@@ -2060,6 +2077,10 @@ def _rwkv7_should_compile(vllm_config: VllmConfig) -> bool:
 @support_torch_compile(
     enable_if=_rwkv7_should_compile,
     dynamic_arg_dims={
+        # Without this the compiled graph bakes the profiling token count
+        # into the intermediate buffers, so every decode step copies a
+        # [max_num_batched_tokens, hidden] block per layer.
+        "input_ids": 0,
         "positions": 0,
         "intermediate_tensors": 0,
         "inputs_embeds": 0,
