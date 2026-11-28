@@ -24,16 +24,18 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
-from vllm_ascend.utils import FP8_METHOD, dispose_tensor
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, FP8_METHOD, dispose_tensor
 
 from ..base import (
     AscendLinearScheme,
     AscendMoEScheme,
+    PreparedLinearInput,
     QuantType,
     WeightSwitchGatherSpec,
 )
@@ -73,14 +75,29 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
         params_dict["weight_scale"] = torch.empty(output_size, input_size // self.group_size, dtype=torch.uint8)
         return params_dict
 
+    def prepare_input_for_overlap(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+    ) -> PreparedLinearInput | None:
+        if x.dim() != 2:
+            return None
+        quantized_x, dynamic_scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
+        return PreparedLinearInput(quantized_x, dynamic_scale, x.dtype)
+
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        x: torch.Tensor | PreparedLinearInput | tuple[torch.Tensor, torch.Tensor],
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
-        if isinstance(x, tuple):
+        if isinstance(x, PreparedLinearInput):
+            quantized_x = x.quantized
+            assert x.scale is not None
+            dynamic_scale = x.scale
+            output_dtype = x.output_dtype
+        elif isinstance(x, tuple):
             quantized_x, dynamic_scale = x
             output_dtype = torch.bfloat16
         else:
@@ -103,19 +120,49 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
         return output
 
     def process_weights_after_loading(self, layer):
+        """Cast the weight to NZ format and reshape its scale for NPU inference.
+
+        Records the original shapes and marks the layer transformed so
+        ``restore_weights_for_rl_loading`` can reverse it before an RL reload.
+        """
+        if getattr(layer, "_mxfp4_transformed", False):
+            return
+        if not hasattr(layer, "_mxfp4_original_shapes"):
+            layer._mxfp4_original_shapes = {
+                "weight": tuple(layer.weight.data.shape),
+                "weight_scale": tuple(layer.weight_scale.data.shape),
+            }
         layer.weight.data = torch_npu.npu_format_cast(
-            layer.weight.data, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch_npu.float4_e2m1fn_x2
+            layer.weight.data,
+            ACL_FORMAT_FRACTAL_NZ,
+            customize_dtype=torch.float8_e4m3fn,
+            input_dtype=torch_npu.float4_e2m1fn_x2,
         )
         layer.weight.data = layer.weight.data.transpose(-1, -2)
         n, k = layer.weight_scale.shape
         layer.weight_scale.data = layer.weight_scale.data.reshape(n, k // 2, 2).transpose(-3, -2)
+        layer._mxfp4_transformed = True
+
+    def restore_weights_for_rl_loading(self, layer):
+        """Undo the NZ/scale transform so the weight loader can reload ND weights.
+
+        Reverses the transpose, casts the weight back to ND (format 2), and
+        restores the scale's original shape.
+        """
+        if not getattr(layer, "_mxfp4_transformed", False):
+            return
+        layer.weight.data = layer.weight.data.transpose(-1, -2)
+        layer.weight.data = torch_npu.npu_format_cast(layer.weight.data, 2)
+        orig_scale_shape = layer._mxfp4_original_shapes["weight_scale"]
+        layer.weight_scale.data = layer.weight_scale.data.transpose(-3, -2).reshape(orig_scale_shape)
+        layer._mxfp4_transformed = False
 
 
 @register_scheme("W4A8_MXFP", "moe")
 class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
     """FusedMoe method for Ascend W4A8_DYNAMIC."""
 
-    supports_eplb = False
+    supports_eplb = True
     quant_type: QuantType = QuantType.W4A8MXFP
     act_quant_type: torch.dtype = torch.float8_e4m3fn
     fused_activations = frozenset({"silu", "situ"})
@@ -125,6 +172,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         ascend_config = get_ascend_config()
         self.dynamic_eplb = False if vllm_config.use_v2_model_runner else ascend_config.eplb_config.dynamic_eplb
+        self.use_expert_weight_list = self.dynamic_eplb or (
+            vllm_config.use_v2_model_runner is True and vllm_config.parallel_config.enable_eplb is True
+        )
 
     @staticmethod
     def get_weight(
@@ -169,7 +219,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 topk_ids=topk_ids,
                 layer=layer,
                 quant_type=self.quant_type,
-                dynamic_eplb=self.dynamic_eplb,
+                dynamic_eplb=self.use_expert_weight_list,
                 expert_map=layer.ascend_expert_map,
                 global_redundant_expert_num=layer.global_redundant_expert_num,
                 mc2_mask=layer.ascend_mc2_mask,
@@ -185,30 +235,222 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             quant_method=self,
         )
 
+    def get_fused_mc2_weights(self, layer: torch.nn.Module) -> MoEWeights:
+        if self.use_expert_weight_list:
+            if _EXTRA_CTX.use_mega_moe:
+                w1 = layer.w13_weight_list
+                w2 = layer.w2_weight_list
+                # Reinterpret checkpoint bytes without copying: EPLB updates
+                # the same scale storage that MegaMoe consumes.
+                w1_scale = [scale.view(torch.float8_e8m0fnu) for scale in layer.w13_weight_scale_list]
+                w2_scale = [scale.view(torch.float8_e8m0fnu) for scale in layer.w2_weight_scale_list]
+            else:
+                w1, w1_scale, w2, w2_scale = self._get_mlp_weights(layer)
+            return MoEWeights(
+                w1=w1,
+                w2=w2,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                w1_scale_bias=None,
+                w2_scale_bias=None,
+            )
+        return MoEWeights(
+            w1=layer.w13_weight,
+            w2=layer.w2_weight,
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            w1_scale_bias=None,
+            w2_scale_bias=None,
+        )
+
+    @staticmethod
+    def get_eplb_weight_views(layer: torch.nn.Module) -> list:
+        if hasattr(layer, "w13_weight_list"):
+            return [
+                layer.w13_weight_list,
+                layer.w2_weight_list,
+                layer.w13_weight_scale_list,
+                layer.w2_weight_scale_list,
+            ]
+        return [
+            layer.w13_weight.transpose(1, 2),
+            layer.w2_weight.transpose(1, 2),
+            layer.w13_weight_scale.transpose(1, 2),
+            layer.w2_weight_scale.transpose(1, 2),
+        ]
+
     def process_weights_after_loading(self, layer):
-        layer.w13_weight.data = torch_npu.npu_format_cast(
-            layer.w13_weight.data, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch_npu.float4_e2m1fn_x2
-        )
-        layer.w2_weight.data = torch_npu.npu_format_cast(
-            layer.w2_weight.data, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch_npu.float4_e2m1fn_x2
-        )
+        """Cast MoE weights to NZ format and reshape their scales for NPU inference.
+
+        Records the original shapes and marks the layer transformed so
+        ``restore_weights_for_rl_loading`` can reverse it before an RL reload.
+        Expert-list weights are intentionally not reversible for RL reload.
+        """
+        if getattr(layer, "_mxfp4_transformed", False):
+            return
+        # MegaMoe and EPLB share one canonical, non-transposed NZ list.
+        # Evaluate after distributed initialization, when the EP group exists.
+        self.use_expert_weight_list = self.use_expert_weight_list or use_cann_megamoe(get_current_vllm_config())
+        if not hasattr(layer, "_mxfp4_original_shapes"):
+            layer._mxfp4_original_shapes = {
+                "w13_weight": tuple(layer.w13_weight.data.shape),
+                "w13_weight_scale": tuple(layer.w13_weight_scale.data.shape),
+                "w2_weight": tuple(layer.w2_weight.data.shape),
+                "w2_weight_scale": tuple(layer.w2_weight_scale.data.shape),
+            }
+        g, n, k = layer.w13_weight_scale.shape
+        layer.w13_weight_scale.data = layer.w13_weight_scale.data.reshape(g, n, k // 2, 2)
+        g, n, k = layer.w2_weight_scale.shape
+        layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g, n, k // 2, 2)
+
+        if self.use_expert_weight_list:
+            is_situ = getattr(layer, "activation", None) in (
+                MoEActivation.SITU,
+                "situ",
+            )
+            w13_input_dtype = torch.float4_e2m1fn_x2 if is_situ else torch_npu.float4_e2m1fn_x2
+
+            layer.w13_weight_list = []
+            for weight in layer.w13_weight.data.unbind(dim=0):
+                # aclnnInplaceCopy does not support DT_FLOAT4_E2M1. Clone the
+                # packed bytes while the tensor is still uint8, then attach
+                # the semantic FP4 dtype required by the SiTU operator.
+                expert_weight = weight.clone()
+                if is_situ:
+                    expert_weight = expert_weight.view(torch.float4_e2m1fn_x2)
+
+                layer.w13_weight_list.append(
+                    torch_npu.npu_format_cast(
+                        expert_weight,
+                        ACL_FORMAT_FRACTAL_NZ,
+                        customize_dtype=torch.float8_e4m3fn,
+                        input_dtype=w13_input_dtype,
+                    )
+                )
+            layer.w2_weight_list = [
+                torch_npu.npu_format_cast(
+                    weight.clone(),
+                    ACL_FORMAT_FRACTAL_NZ,
+                    customize_dtype=torch.float8_e4m3fn,
+                    input_dtype=torch_npu.float4_e2m1fn_x2,
+                )
+                for weight in layer.w2_weight.data.unbind(dim=0)
+            ]
+            # GMM-SiTU consumes contiguous N-major expert lists. Ordinary GMM
+            # gets zero-copy transposed views from _get_mlp_weights.
+            layer.w13_weight_scale_list = [scale.clone() for scale in layer.w13_weight_scale.data.unbind(dim=0)]
+            layer.w2_weight_scale_list = [scale.clone() for scale in layer.w2_weight_scale.data.unbind(dim=0)]
+            del layer.w13_weight
+            del layer.w2_weight
+            del layer.w13_weight_scale
+            del layer.w2_weight_scale
+            torch.npu.empty_cache()
+
+        else:
+            # Non-mega path (npu_grouped_matmul): format-cast to FRACTAL_NZ and
+            # transpose to (in, out) so the packed FP4 K is interpreted correctly.
+            w13 = layer.w13_weight.data
+            w13_input_dtype = torch_npu.float4_e2m1fn_x2
+            if getattr(layer, "activation", None) in (MoEActivation.SITU, "situ"):
+                # The native GMSQ schema requires FP4 semantic dtype metadata.
+                w13 = w13.view(torch.float4_e2m1fn_x2)
+                w13_input_dtype = torch.float4_e2m1fn_x2
+            layer.w13_weight.data = torch_npu.npu_format_cast(
+                w13,
+                ACL_FORMAT_FRACTAL_NZ,
+                customize_dtype=torch.float8_e4m3fn,
+                input_dtype=w13_input_dtype,
+            )
+            layer.w2_weight.data = torch_npu.npu_format_cast(
+                layer.w2_weight.data,
+                ACL_FORMAT_FRACTAL_NZ,
+                customize_dtype=torch.float8_e4m3fn,
+                input_dtype=torch_npu.float4_e2m1fn_x2,
+            )
+            layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
+            layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
+            layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2)
+            layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(-3, -2)
+        layer._mxfp4_transformed = True
+
+    def restore_weights_for_rl_loading(self, layer):
+        """Undo the NZ/scale transform so the weight loader can reload ND weights.
+
+        Reverses the transpose, casts the expert weights back to ND (format 2),
+        and restores the scales' original shapes.
+        """
+        if not getattr(layer, "_mxfp4_transformed", False):
+            return
+        if self.use_expert_weight_list:
+            raise RuntimeError("RL weight reload is not supported with W4A8-MXFP expert lists (EPLB or MegaMoe).")
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
         layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
-        g, n, k = layer.w13_weight_scale.shape
-        layer.w13_weight_scale.data = layer.w13_weight_scale.data.reshape(g, n, k // 2, 2).transpose(-3, -2)
-        g, n, k = layer.w2_weight_scale.shape
-        layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g, n, k // 2, 2).transpose(-3, -2)
+        layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, 2)
+        if getattr(layer, "activation", None) in (MoEActivation.SITU, "situ"):
+            layer.w13_weight.data = layer.w13_weight.data.view(torch.uint8)
+        layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, 2)
+        orig_shapes = layer._mxfp4_original_shapes
+        layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2).reshape(
+            orig_shapes["w13_weight_scale"]
+        )
+        layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(-3, -2).reshape(
+            orig_shapes["w2_weight_scale"]
+        )
+        layer._mxfp4_transformed = False
+
+    def _get_mlp_weights(self, layer):
+        if self.use_expert_weight_list:
+            return (
+                [weight.transpose(0, 1) for weight in layer.w13_weight_list],
+                [scale.transpose(0, 1) for scale in layer.w13_weight_scale_list],
+                [weight.transpose(0, 1) for weight in layer.w2_weight_list],
+                [scale.transpose(0, 1) for scale in layer.w2_weight_scale_list],
+            )
+        return (
+            [layer.w13_weight],
+            [layer.w13_weight_scale],
+            [layer.w2_weight],
+            [layer.w2_weight_scale],
+        )
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         hidden_states = mlp_compute_input.hidden_states
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
         layer = mlp_compute_input.layer
         assert layer is not None
+        if (
+            mlp_compute_input.activation == MoEActivation.SITU
+            and mlp_compute_input.group_list_type in (0, 1)
+            and self.group_size == 32
+            and (mlp_compute_input.activation_situ_linear_beta or 0.0) > 0.0
+        ):
+            if self.use_expert_weight_list:
+                w1 = layer.w13_weight_list
+                w1_scale = layer.w13_weight_scale_list
+            else:
+                w1 = layer.w13_weight
+                w1_scale = layer.w13_weight_scale
+            hidden_states, out_scale, _ = DeviceOperator.npu_grouped_matmul_situ_quant(
+                x=hidden_states,
+                weight=w1,
+                weight_scale=w1_scale,
+                x_scale=pertoken_scale,
+                group_list=mlp_compute_input.group_list,
+                group_list_type=mlp_compute_input.group_list_type,
+                beta=(
+                    1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta
+                ),
+                linear_beta=mlp_compute_input.activation_situ_linear_beta or 0.0,
+                mxfp_quant_dtype=self.quant_type,
+            )
+            dispose_tensor(mlp_compute_input.hidden_states)
+            return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
+        w1, w1_scale, _, _ = self._get_mlp_weights(layer)
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
-            weight=[layer.w13_weight],
+            weight=w1,
             scale=None,
-            antiquant_scale=[layer.w13_weight_scale],
+            antiquant_scale=w1_scale,
             scale_dtype=None,
             per_token_scale=[pertoken_scale],
             per_token_scale_dtype=torch_npu.float8_e8m0fnu,
@@ -258,10 +500,11 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
         layer = mlp_compute_input.layer
         assert layer is not None
+        w1, w1_scale, _, _ = self._get_mlp_weights(layer)
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
-            weight=[layer.w13_weight],
-            scale=[layer.w13_weight_scale],
+            weight=w1,
+            scale=w1_scale,
             per_token_scale=[pertoken_scale],
             bias=None,
             split_item=2,
@@ -282,6 +525,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
     def apply_gmm2(self, mlp_compute_input: MoEMlpComputeInput, hidden_states, act_out_scale):
         layer = mlp_compute_input.layer
         assert layer is not None
+        _, _, w2, w2_scale = self._get_mlp_weights(layer)
         input_dtype = mlp_compute_input.hidden_states.dtype
         use_bf16 = input_dtype in [torch.bfloat16, torch.float8_e4m3fn]
         output_dtype = (
@@ -291,9 +535,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         )
         return torch_npu.npu_grouped_matmul(
             x=[hidden_states],
-            weight=[layer.w2_weight],
+            weight=w2,
             scale=None,
-            antiquant_scale=[layer.w2_weight_scale],
+            antiquant_scale=w2_scale,
             bias=None,
             per_token_scale=[act_out_scale],
             split_item=2,
@@ -329,27 +573,3 @@ class AscendW4A8MXFPDSDynamicFusedMoEMethod(AscendW4A8MXFPDynamicFusedMoEMethod)
             num_experts, hidden_sizes, intermediate_size_per_partition // self.group_size, dtype=torch.float8_e8m0fnu
         )
         return param_dict
-
-    def process_weights_after_loading(self, layer):
-        layer.w13_weight.data = torch_npu.npu_format_cast(
-            layer.w13_weight.data.view(torch.uint8),
-            29,
-            customize_dtype=torch.float8_e4m3fn,
-            input_dtype=torch_npu.float4_e2m1fn_x2,
-        )
-        layer.w2_weight.data = torch_npu.npu_format_cast(
-            layer.w2_weight.data.view(torch.uint8),
-            29,
-            customize_dtype=torch.float8_e4m3fn,
-            input_dtype=torch_npu.float4_e2m1fn_x2,
-        )
-        layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
-        layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
-        g, n, k = layer.w13_weight_scale.shape
-        layer.w13_weight_scale.data = (
-            layer.w13_weight_scale.data.reshape(g, n, k // 2, 2).view(torch.uint8).transpose(-3, -2)
-        )
-        g, n, k = layer.w2_weight_scale.shape
-        layer.w2_weight_scale.data = (
-            layer.w2_weight_scale.data.reshape(g, n, k // 2, 2).view(torch.uint8).transpose(-3, -2)
-        )

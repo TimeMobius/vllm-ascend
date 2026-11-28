@@ -48,13 +48,6 @@ from vllm_ascend.rwkv7_config import (
 # begin-env-vars-definition
 
 
-def _strict_binary_env(name: str, default: str = "0") -> bool:
-    value = os.getenv(name, default)
-    if value not in {"0", "1"}:
-        raise ValueError(f"{name} must be either '0' or '1', got {value!r}")
-    return value == "1"
-
-
 env_variables: dict[str, Callable[[], Any]] = {
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
