@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only RWKV7 model."""
 
+import os
 import re
 from collections.abc import Iterable
 from itertools import islice
@@ -59,10 +60,20 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm_ascend import envs
 from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.ops.triton.fla import fused_recurrent_rwkv7
+from vllm_ascend.ops.triton.fla.rwkv7_token_shift import (
+    can_use_token_shift_varlen,
+    token_shift_varlen_fused,
+)
 from vllm_ascend.ops.triton.mamba.state_index import (
     gather_ssm_states,
     scatter_ssm_states_,
 )
+
+# Fused varlen token shift (one launch instead of ~8 per layer). Disable to
+# compare against the reference decomposition.
+_RWKV7_TOKEN_SHIFT_FUSED = os.getenv(
+    "VLLM_ASCEND_RWKV7_DISABLE_TOKEN_SHIFT_FUSED", "0"
+).strip().lower() in ("", "0", "false", "no", "off")
 
 # Snapshot the RWKV7 configuration once per process so the dispatch hot paths
 # never re-resolve environment variables per decode step.
@@ -255,6 +266,10 @@ def token_shift_with_cache_varlen(
     query_start_loc: torch.Tensor,
     cached_state: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if _RWKV7_TOKEN_SHIFT_FUSED and can_use_token_shift_varlen(
+        hidden_states, query_start_loc, cached_state
+    ):
+        return token_shift_varlen_fused(hidden_states, query_start_loc, cached_state)
     delta = torch.empty_like(hidden_states)
     if hidden_states.shape[0] == 0:
         if cached_state is not None:
