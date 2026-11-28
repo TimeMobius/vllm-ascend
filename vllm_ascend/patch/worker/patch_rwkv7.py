@@ -113,6 +113,36 @@ def _is_npu_available() -> bool:
         return False
 
 
+def _as_fp32(tensor: torch.Tensor) -> torch.Tensor:
+    """Return `tensor` as fp32 (no copy when it already is fp32)."""
+    return tensor if tensor.dtype == torch.float32 else tensor.float()
+
+
+def _scan_args_fp32(
+    r: torch.Tensor,
+    w: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    kk: torch.Tensor,
+    a: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """Operands for the exact PyTorch scan reference.
+
+    The Triton scans upcast every operand in-register, so the fast path may pass
+    the hidden dtype through; the reference performs real arithmetic in the
+    operand dtype (``torch.exp`` on bf16 rounds), so it must see the upstream
+    fp32 operands to stay bit-identical.
+    """
+    return (
+        _as_fp32(r),
+        _as_fp32(w),
+        _as_fp32(k),
+        _as_fp32(v),
+        _as_fp32(kk),
+        _as_fp32(a),
+    )
+
+
 def _can_use_fused_recurrent(
     r: torch.Tensor,
     w: torch.Tensor,
@@ -402,7 +432,9 @@ def _patch_rwkv7_recurrent_scan():
 
         if not _can_use_fused_recurrent(r, w, k, v, kk, a):
             dispatch_fallback(DispatchKind.RECURRENT_SCAN, "guard_false")
-            return original_recurrent_scan(r, w, k, v, kk, a, initial_state)
+            return original_recurrent_scan(
+                *_scan_args_fp32(r, w, k, v, kk, a), initial_state
+            )
 
         # Compute output using fused kernel
         # fused_recurrent_rwkv7 expects 4D [B, T, H, K] but we have 3D [T, H, K]
@@ -447,7 +479,9 @@ def _patch_rwkv7_recurrent_scan():
             return output, final_state
         except Exception:
             dispatch_fallback(DispatchKind.RECURRENT_SCAN, "kernel_exception")
-            return original_recurrent_scan(r, w, k, v, kk, a, initial_state)
+            return original_recurrent_scan(
+                *_scan_args_fp32(r, w, k, v, kk, a), initial_state
+            )
 
     # Install the patched function
     rwkv7_module._rwkv7_recurrent_scan = _rwkv7_recurrent_scan_ascend
@@ -493,7 +527,9 @@ def _patch_rwkv7_recurrent_scan_varlen():
         if not _can_use_fused_recurrent(r, w, k, v, kk, a):
             dispatch_fallback(DispatchKind.RECURRENT_SCAN_VARLEN, "guard_false")
             return original_recurrent_scan_varlen(
-                r, w, k, v, kk, a, query_start_loc, initial_state
+                *_scan_args_fp32(r, w, k, v, kk, a),
+                query_start_loc,
+                initial_state,
             )
 
         # fused kernel expects cu_seqlens and B=1 in 4D; unsqueeze(0) gives [1, T, H, K]
@@ -541,7 +577,9 @@ def _patch_rwkv7_recurrent_scan_varlen():
         except Exception:
             dispatch_fallback(DispatchKind.RECURRENT_SCAN_VARLEN, "kernel_exception")
             return original_recurrent_scan_varlen(
-                r, w, k, v, kk, a, query_start_loc, initial_state
+                *_scan_args_fp32(r, w, k, v, kk, a),
+                query_start_loc,
+                initial_state,
             )
 
     rwkv7_module._rwkv7_recurrent_scan_varlen = _rwkv7_recurrent_scan_varlen_ascend
@@ -635,7 +673,13 @@ def _patch_finalize_attention_output():
         ):
             dispatch_fallback(DispatchKind.EPILOGUE, "guard_false")
             return original_finalize(
-                self, recurrent_output, r, k, v, g, hidden_dtype
+                self,
+                recurrent_output,
+                _as_fp32(r),
+                _as_fp32(k),
+                _as_fp32(v),
+                g,
+                hidden_dtype,
             )
 
         try:
@@ -643,6 +687,8 @@ def _patch_finalize_attention_output():
                 num_tokens,
                 recurrent_output.shape[1],
             )
+            # Emit the hidden dtype straight from the kernel: the fp32 store
+            # plus the follow-up `.to(hidden_dtype)` copy are both redundant.
             output = ops.rwkv7_lnx_rkvres_xg(
                 recurrent_output=recurrent_output,
                 r=r,
@@ -653,10 +699,10 @@ def _patch_finalize_attention_output():
                 bias=local_bias,
                 g=g,
                 eps=self.g_norm.eps,
+                output_dtype=hidden_dtype,
                 rows=rows,
             )
             dispatch_hit(DispatchKind.EPILOGUE)
-            output = output.to(hidden_dtype)
             if _can_use_direct_linear(self.o_proj, output):
                 output = _direct_linear(self.o_proj, output)
             else:
@@ -665,7 +711,13 @@ def _patch_finalize_attention_output():
         except Exception:
             dispatch_fallback(DispatchKind.EPILOGUE, "kernel_exception")
             return original_finalize(
-                self, recurrent_output, r, k, v, g, hidden_dtype
+                self,
+                recurrent_output,
+                _as_fp32(r),
+                _as_fp32(k),
+                _as_fp32(v),
+                g,
+                hidden_dtype,
             )
 
     RWKV7Attention._finalize_attention_output = _finalize_attention_output_ascend
@@ -709,12 +761,20 @@ def _patch_recurrent_inputs():
         delta: torch.Tensor,
         v_first: torch.Tensor | None,
     ):
-        x_r = self.x_r.squeeze(0).squeeze(0)
-        x_w = self.x_w.squeeze(0).squeeze(0)
-        x_k = self.x_k.squeeze(0).squeeze(0)
-        x_v = self.x_v.squeeze(0).squeeze(0)
-        x_a = self.x_a.squeeze(0).squeeze(0)
-        x_g = self.x_g.squeeze(0).squeeze(0)
+        # The six mix vectors are constant parameters; their squeezed views are
+        # cached once instead of rebuilding twelve aten view ops per layer.
+        mix_vectors = getattr(self, "_ascend_mix_vectors", None)
+        if mix_vectors is None:
+            mix_vectors = (
+                self.x_r.reshape(-1),
+                self.x_w.reshape(-1),
+                self.x_k.reshape(-1),
+                self.x_v.reshape(-1),
+                self.x_a.reshape(-1),
+                self.x_g.reshape(-1),
+            )
+            self._ascend_mix_vectors = mix_vectors
+        x_r, x_w, x_k, x_v, x_a, x_g = mix_vectors
 
         # Try mix6 kernel first for the 6 mixing operations
         mix6_guard_passed = False
@@ -775,31 +835,55 @@ def _patch_recurrent_inputs():
         a = self.a_lora(xa).sigmoid()
         g = self.g_lora(xg)
 
-        r = r.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-        w = w.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-        k = k.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-        a = a.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-        v = v.view(-1, self.local_num_heads, self.head_v_dim).to(torch.float32)
+        # Prefill kernels upcast bf16 in-register, so the fp32 casts upstream
+        # performs before dispatching are redundant there; decode kernels demand
+        # fp32 and keep them. `v` stays fp32 in both paths because the recurrent
+        # kernel allocates its output with `v`'s dtype and the epilogue group
+        # norm must see the unrounded accumulator.
+        bf16_prefill = (
+            hidden_states.dtype == torch.bfloat16
+            and getattr(self, "_ascend_bf16_prefill", False)
+        )
+        if bf16_prefill:
+            r = r.view(-1, self.local_num_heads, self.head_dim)
+            w = w.view(-1, self.local_num_heads, self.head_dim)
+            k = k.view(-1, self.local_num_heads, self.head_dim)
+            a = a.view(-1, self.local_num_heads, self.head_dim)
+            v = v.view(-1, self.local_num_heads, self.head_v_dim).to(torch.float32)
+        else:
+            r = r.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+            w = w.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+            k = k.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+            a = a.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+            v = v.view(-1, self.local_num_heads, self.head_v_dim).to(torch.float32)
 
-        # Lazy-cache float32 versions of constant params to avoid
-        # repeated .to(torch.float32) in the decode hot path.
+        # Lazy-cache float32 versions of constant params to avoid repeated
+        # slice/cast/view work in the hot path.  `k_k`/`k_a` are cached in the
+        # 2D [H, K] layout `rwkv7_kk_pre` expects.
         _k_k_fp32 = getattr(self, "_ascend_k_k_fp32", None)
         if _k_k_fp32 is None:
-            _k_k_fp32 = self.k_k[self.key_start : self.key_end].view(
-                1, self.local_num_heads, self.head_dim
-            ).to(torch.float32).contiguous()
+            _k_k_fp32 = (
+                self.k_k[self.key_start : self.key_end]
+                .view(self.local_num_heads, self.head_dim)
+                .to(torch.float32)
+                .contiguous()
+            )
             self._ascend_k_k_fp32 = _k_k_fp32
         _k_a_fp32 = getattr(self, "_ascend_k_a_fp32", None)
         if _k_a_fp32 is None:
-            _k_a_fp32 = self.k_a[self.key_start : self.key_end].view(
-                1, self.local_num_heads, self.head_dim
-            ).to(torch.float32).contiguous()
+            _k_a_fp32 = (
+                self.k_a[self.key_start : self.key_end]
+                .view(self.local_num_heads, self.head_dim)
+                .to(torch.float32)
+                .contiguous()
+            )
             self._ascend_k_a_fp32 = _k_a_fp32
 
-        # Try kk_pre kernel for fused kk normalization and k adjustment
-        # kk_pre expects k_k and k_a as [H, K], but local_k_k/a are [1, H, K]
-        local_k_k_2d = _k_k_fp32.squeeze(0)  # [H, K]
-        local_k_a_2d = _k_a_fp32.squeeze(0)  # [H, K]
+        # Try kk_pre kernel for fused kk normalization and k adjustment.
+        # k_k/k_a stay fp32 so the kernel emits fp32 k/kk (as upstream does);
+        # k/a are handed over in the hidden dtype and upcast in-register.
+        local_k_k_2d = _k_k_fp32  # [H, K]
+        local_k_a_2d = _k_a_fp32  # [H, K]
 
         if _can_use_kk_pre_kernel(k, local_k_k_2d, a, local_k_a_2d):
             try:
@@ -828,6 +912,54 @@ def _patch_recurrent_inputs():
 
     RWKV7Attention._project_recurrent_inputs = _project_recurrent_inputs_ascend
     RWKV7Attention._ASCEND_PROJECTION_PATCHED = True
+
+
+def _patch_prefill_entrypoints():
+    """Tag prefill entrypoints so the projection can keep the hidden dtype.
+
+    The persistent-state decode kernels guard on ``dtype == torch.float32`` and
+    fall back to a slow PyTorch path otherwise, while every prefill consumer
+    (``rwkv7_kk_pre``, ``fused_recurrent_rwkv7``, ``rwkv7_lnx_rkvres_xg``) loads
+    with ``.to(tl.float32)`` in-register.  Feeding the hidden dtype straight to
+    the prefill kernels is therefore bit-identical to the fp32 cast the upstream
+    code performs, and drops four cast launches per layer.
+
+    The scope is a plain per-module attribute set around the prefill call; the
+    prefill path runs eagerly, so no graph captures the flag.
+    """
+    try:
+        rwkv7_module = importlib.import_module("vllm_ascend.models.rwkv7")
+        RWKV7Attention = rwkv7_module.RWKV7Attention
+    except ImportError:
+        return
+
+    if getattr(RWKV7Attention, "_ASCEND_PREFILL_DTYPE_PATCHED", False):
+        return
+
+    def _make_scoped(fn):
+        def scoped(self, *args, **kwargs):
+            previous = getattr(self, "_ascend_bf16_prefill", False)
+            self._ascend_bf16_prefill = True
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                self._ascend_bf16_prefill = previous
+
+        scoped._ascend_dtype_scoped = True
+        scoped.__name__ = getattr(fn, "__name__", "scoped_prefill")
+        return scoped
+
+    for name in (
+        "forward_prefill_batch",
+        "forward_prefill_batch_cache_all",
+        "forward_prefill_cache_all",
+    ):
+        original = getattr(RWKV7Attention, name, None)
+        if original is None or getattr(original, "_ascend_dtype_scoped", False):
+            continue
+        setattr(RWKV7Attention, name, _make_scoped(original))
+
+    RWKV7Attention._ASCEND_PREFILL_DTYPE_PATCHED = True
 
 
 def _patch_linear_attention_metadata():
@@ -1036,6 +1168,7 @@ def apply_patch():
     _patch_rwkv7_recurrent_scan_varlen()
     _patch_finalize_attention_output()
     _patch_recurrent_inputs()
+    _patch_prefill_entrypoints()
     _patch_linear_attention_metadata()
 
 
