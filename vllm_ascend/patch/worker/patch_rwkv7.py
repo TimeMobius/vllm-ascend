@@ -264,13 +264,10 @@ def _can_use_mix6_kernel(
     # hidden_states and delta must have same shape
     if hidden_states.shape != delta.shape:
         return False
-    # Skip Triton kernel for small tensors (decode T=1) where
-    # kernel launch overhead dominates; use PyTorch reference instead.
-    # For T >= 4 the fused kernel starts to benefit from parallelism.
-    if hidden_states.ndim == 2 and hidden_states.shape[0] < 4:
-        return False
-    if hidden_states.ndim == 3 and hidden_states.shape[0] < 4:
-        return False
+    # This used to fall back for batches below 4 because an extra launch cost
+    # more than the six addcmuls it replaces. Decode now replays a captured
+    # graph, where a node costs ~0.02 us, so the fused path wins at every batch
+    # size -- and it is what prefill already uses.
     return True
 
 
