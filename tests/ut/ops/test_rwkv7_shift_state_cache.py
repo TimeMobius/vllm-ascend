@@ -59,12 +59,17 @@ def test_npu_shift_state_cache_d4096_matches_reference_and_dispatches_single_ker
     feature_dim = 4096  # production RWKV7 shift-state width
     generator = torch.Generator(device="npu").manual_seed(91)
 
-    attn_cache = torch.randn(cache_slots, feature_dim, generator=generator, device="npu", dtype=torch.bfloat16)
-    ffn_cache = torch.randn(cache_slots, feature_dim, generator=generator, device="npu", dtype=torch.bfloat16)
+    cache_stride = feature_dim + 32
+    attn_storage = torch.randn(cache_slots, cache_stride, generator=generator, device="npu", dtype=torch.bfloat16)
+    ffn_storage = torch.randn(cache_slots, cache_stride, generator=generator, device="npu", dtype=torch.bfloat16)
+    attn_cache = attn_storage[:, :feature_dim]
+    ffn_cache = ffn_storage[:, :feature_dim]
     attn_shift = torch.randn(batch_size, feature_dim, generator=generator, device="npu", dtype=torch.bfloat16)
     ffn_shift = torch.randn(batch_size, feature_dim, generator=generator, device="npu", dtype=torch.bfloat16)
     slot_ids = torch.tensor([3, -1, 7, 0, -1, 12, 5, 1], dtype=torch.long, device="npu")
 
+    attn_padding = attn_storage[:, feature_dim:].clone()
+    ffn_padding = ffn_storage[:, feature_dim:].clone()
     expected_attn = attn_cache.clone()
     expected_ffn = ffn_cache.clone()
     valid_mask = slot_ids >= 0
@@ -94,3 +99,5 @@ def test_npu_shift_state_cache_d4096_matches_reference_and_dispatches_single_ker
     assert calls == [expected_grid], f"D={feature_dim} expected single tiled launch {expected_grid}, got {calls}"
     torch.testing.assert_close(attn_cache, expected_attn, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(ffn_cache, expected_ffn, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(attn_storage[:, feature_dim:], attn_padding)
+    torch.testing.assert_close(ffn_storage[:, feature_dim:], ffn_padding)

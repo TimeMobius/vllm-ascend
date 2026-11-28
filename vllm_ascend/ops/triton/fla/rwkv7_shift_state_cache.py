@@ -48,8 +48,12 @@ def _can_use_triton(
     if (
         attn_cache.dtype != ffn_cache.dtype
         or attn_cache.device != ffn_cache.device
-        or not attn_cache.is_contiguous()
-        or not ffn_cache.is_contiguous()
+        or attn_cache.ndim != 2
+        or ffn_cache.ndim != 2
+        or attn_cache.stride(1) != 1
+        or ffn_cache.stride(1) != 1
+        or attn_cache.stride(0) < attn_cache.shape[1]
+        or ffn_cache.stride(0) < ffn_cache.shape[1]
     ):
         return False
     if (
@@ -64,6 +68,8 @@ def _can_use_triton(
     if slot_ids.device != attn_cache.device or slot_ids.dtype != torch.long or not slot_ids.is_contiguous():
         return False
     if attn_cache.ndim != 2 or ffn_cache.ndim != 2 or attn_cache.shape[1] != ffn_cache.shape[1]:
+        return False
+    if attn_cache.stride(0) != ffn_cache.stride(0):
         return False
     if attn_cache.shape[1] <= 0:
         return False
@@ -82,6 +88,7 @@ if HAS_TRITON:
         ffn_shift_ptr,
         B,
         D,
+        CACHE_STRIDE: tl.constexpr,
         BLOCK_B: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
@@ -113,14 +120,14 @@ if HAS_TRITON:
             store_mask = valid_lane & d_in_range & (slot_id >= 0)
             attn_src = tl.load(shift_row, mask=store_mask)
             tl.store(
-                attn_cache_ptr + slot_id * D + d_offsets,
+                attn_cache_ptr + slot_id * CACHE_STRIDE + d_offsets,
                 attn_src,
                 mask=store_mask,
             )
 
             ffn_src = tl.load(ffn_shift_ptr + batch_idx * D + d_offsets, mask=store_mask)
             tl.store(
-                ffn_cache_ptr + slot_id * D + d_offsets,
+                ffn_cache_ptr + slot_id * CACHE_STRIDE + d_offsets,
                 ffn_src,
                 mask=store_mask,
             )
@@ -192,6 +199,7 @@ def rwkv7_shift_state_cache(
         ffn_shift,
         B,
         D,
+        attn_cache.stride(0),
         BLOCK_B=_BLOCK_B_SHIFT_STATE,
         BLOCK_D=_BLOCK_D_SHIFT_STATE,
         num_warps=4,
