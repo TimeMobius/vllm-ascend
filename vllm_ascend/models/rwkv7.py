@@ -66,7 +66,9 @@ from vllm_ascend.ops.triton.fla.rwkv7_token_shift import (
 )
 from vllm_ascend.ops.triton.mamba.state_index import (
     gather_ssm_states,
+    gather_ssm_states_pair,
     scatter_ssm_states_,
+    scatter_ssm_states_pair_,
 )
 
 # Fused varlen token shift (one launch instead of ~8 per layer). Disable to
@@ -1482,12 +1484,13 @@ class RWKV7Block(nn.Module, MambaBase):
             has_initial_state = has_initial_state.to(
                 device=slot_ids.device, dtype=torch.bool
             )
-        states = (
-            gather_ssm_states(self.kv_cache[0], slot_ids, has_initial_state),
-            gather_ssm_states(self.kv_cache[1], slot_ids, has_initial_state),
-            gather_ssm_states(self.kv_cache[2], slot_ids, has_initial_state),
+        attn_shift, ffn_shift = gather_ssm_states_pair(
+            self.kv_cache[0], self.kv_cache[2], slot_ids, has_initial_state
         )
-        return states
+        recurrent = gather_ssm_states(
+            self.kv_cache[1], slot_ids, has_initial_state
+        )
+        return attn_shift, recurrent, ffn_shift
 
     def _get_prefill_kv_states(
         self,
@@ -1524,14 +1527,15 @@ class RWKV7Block(nn.Module, MambaBase):
         recurrent_state: torch.Tensor,
         ffn_shift_state: torch.Tensor,
     ) -> None:
-        scatter_ssm_states_(
-            self.kv_cache[0], slot_ids, attn_shift_state.to(self.kv_cache[0].dtype)
+        scatter_ssm_states_pair_(
+            self.kv_cache[0],
+            self.kv_cache[2],
+            slot_ids,
+            attn_shift_state.to(self.kv_cache[0].dtype),
+            ffn_shift_state.to(self.kv_cache[2].dtype),
         )
         scatter_ssm_states_(
             self.kv_cache[1], slot_ids, recurrent_state.to(self.kv_cache[1].dtype)
-        )
-        scatter_ssm_states_(
-            self.kv_cache[2], slot_ids, ffn_shift_state.to(self.kv_cache[2].dtype)
         )
 
     def _run_decode_batch(
@@ -1879,8 +1883,9 @@ class RWKV7Block(nn.Module, MambaBase):
             if can_use_cache_recurrent:
                 _all_init = decode_slot_ids.new_ones(decode_slot_ids.shape, dtype=torch.bool)
                 attn_shift, ffn_shift = (
-                    gather_ssm_states(self.kv_cache[0], decode_slot_ids, _all_init),
-                    gather_ssm_states(self.kv_cache[2], decode_slot_ids, _all_init),
+                    *gather_ssm_states_pair(
+                        self.kv_cache[0], self.kv_cache[2], decode_slot_ids, _all_init
+                    ),
                 )
                 out, vf_out, attn_shift, ffn_shift = (
                     self._run_decode_batch_with_recurrent_cache(

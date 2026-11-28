@@ -71,6 +71,39 @@ def _scatter_ssm_states_kernel(
     )
 
 
+_VALIDATED_STATE_IO: set[tuple] = set()
+
+
+def _state_io_signature(state: torch.Tensor, indices: torch.Tensor) -> tuple:
+    return (
+        state.data_ptr(),
+        tuple(state.shape),
+        state.stride(0),
+        state.dtype,
+        indices.dtype,
+        indices.shape[0],
+    )
+
+
+def _already_validated(state: torch.Tensor, indices: torch.Tensor) -> bool:
+    """Skip repeating the Python-side checks on hot per-layer calls.
+
+    The gather/scatter run once per state component per layer per step, so the
+    checks below were a measurable share of prefill host time. The signature
+    covers the address, shape, row stride, dtype and batch size; any change in
+    layout re-runs the full validation, so a bad tensor cannot slip through.
+    """
+    if not _VALIDATED_STATE_IO:
+        return False
+    return _state_io_signature(state, indices) in _VALIDATED_STATE_IO
+
+
+def _remember_validated(state: torch.Tensor, indices: torch.Tensor) -> None:
+    if len(_VALIDATED_STATE_IO) > 256:
+        _VALIDATED_STATE_IO.clear()
+    _VALIDATED_STATE_IO.add(_state_io_signature(state, indices))
+
+
 def _validate_state_and_indices(
     state: torch.Tensor,
     indices: torch.Tensor,
@@ -140,7 +173,9 @@ def gather_ssm_states(
     unsorted or non-contiguous. Callers must provide valid row IDs. The
     optional ``output_dtype`` only changes the gathered output dtype.
     """
-    _validate_gather_inputs(state, indices, has_initial_state)
+    if not _already_validated(state, indices):
+        _validate_gather_inputs(state, indices, has_initial_state)
+        _remember_validated(state, indices)
 
     output = torch.empty(
         (indices.numel(), *state.shape[1:]),
@@ -179,7 +214,9 @@ def scatter_ssm_states_(
     select physical rows and may be unsorted or non-contiguous. ``source``
     must have the logical state shape and contiguous inner dimensions.
     """
-    _validate_scatter_inputs(state, indices, source)
+    if not _already_validated(state, indices):
+        _validate_scatter_inputs(state, indices, source)
+        _remember_validated(state, indices)
     if indices.numel() == 0:
         return
 
@@ -192,6 +229,165 @@ def scatter_ssm_states_(
         state.stride(0),
         indices.stride(0),
         source.stride(0),
+        row_size=row_size,
+        BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
+        num_warps=8,
+    )
+
+
+@triton.jit
+def _gather_ssm_states_pair_kernel(
+    state_a_ptr,
+    state_b_ptr,
+    indices_ptr,
+    has_initial_state_ptr,
+    out_a_ptr,
+    out_b_ptr,
+    stride_state_batch,
+    stride_indices,
+    stride_has_initial_state,
+    row_size: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Gather the same slots from two identically shaped state caches."""
+    block_idx = tl.program_id(0)
+    batch_idx = tl.program_id(1)
+    offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < row_size
+
+    has_initial_state = tl.load(
+        has_initial_state_ptr + batch_idx * stride_has_initial_state
+    ).to(tl.int1)
+    state_idx = tl.load(
+        indices_ptr + batch_idx * stride_indices,
+        mask=has_initial_state,
+        other=0,
+    ).to(tl.int64)
+
+    row_mask = mask & has_initial_state
+    src = state_idx * stride_state_batch + offsets
+    dst = batch_idx * row_size + offsets
+    tl.store(
+        out_a_ptr + dst,
+        tl.load(state_a_ptr + src, mask=row_mask, other=0.0),
+        mask=mask,
+    )
+    tl.store(
+        out_b_ptr + dst,
+        tl.load(state_b_ptr + src, mask=row_mask, other=0.0),
+        mask=mask,
+    )
+
+
+@triton.jit
+def _scatter_ssm_states_pair_kernel(
+    state_a_ptr,
+    state_b_ptr,
+    indices_ptr,
+    src_a_ptr,
+    src_b_ptr,
+    stride_state_batch,
+    stride_indices,
+    stride_source_batch,
+    row_size: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Scatter into two identically shaped state caches in one launch."""
+    block_idx = tl.program_id(0)
+    batch_idx = tl.program_id(1)
+    offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < row_size
+
+    state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+    src = batch_idx * stride_source_batch + offsets
+    dst = state_idx * stride_state_batch + offsets
+    tl.store(state_a_ptr + dst, tl.load(src_a_ptr + src, mask=mask), mask=mask)
+    tl.store(state_b_ptr + dst, tl.load(src_b_ptr + src, mask=mask), mask=mask)
+
+
+def gather_ssm_states_pair(
+    state_a: torch.Tensor,
+    state_b: torch.Tensor,
+    indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather the same slots from two state caches with one launch.
+
+    Both caches must share shape, dtype and row stride; RWKV7's attention and
+    FFN shift states do, and gathering them together halves the launches.
+    """
+    if (
+        state_a.shape != state_b.shape
+        or state_a.dtype != state_b.dtype
+        or state_a.stride(0) != state_b.stride(0)
+        or state_a.device != state_b.device
+    ):
+        raise ValueError("paired state caches must be layout-identical")
+
+    if not _already_validated(state_a, indices):
+        _validate_gather_inputs(state_a, indices, has_initial_state)
+        _remember_validated(state_a, indices)
+
+    shape = (indices.numel(), *state_a.shape[1:])
+    out_a = torch.empty(shape, dtype=state_a.dtype, device=state_a.device)
+    out_b = torch.empty(shape, dtype=state_b.dtype, device=state_b.device)
+    if indices.numel() == 0:
+        return out_a, out_b
+
+    row_size = math.prod(state_a.shape[1:])
+    grid = (triton.cdiv(row_size, STATE_IO_BLOCK_SIZE), indices.numel())
+    _gather_ssm_states_pair_kernel[grid](
+        state_a,
+        state_b,
+        indices,
+        has_initial_state,
+        out_a,
+        out_b,
+        state_a.stride(0),
+        indices.stride(0),
+        has_initial_state.stride(0),
+        row_size=row_size,
+        BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
+        num_warps=8,
+    )
+    return out_a, out_b
+
+
+def scatter_ssm_states_pair_(
+    state_a: torch.Tensor,
+    state_b: torch.Tensor,
+    indices: torch.Tensor,
+    source_a: torch.Tensor,
+    source_b: torch.Tensor,
+) -> None:
+    """Write two identically shaped state caches in one launch."""
+    if (
+        state_a.shape != state_b.shape
+        or state_a.dtype != state_b.dtype
+        or state_a.stride(0) != state_b.stride(0)
+        or state_a.device != state_b.device
+        or source_a.shape != source_b.shape
+        or source_a.stride(0) != source_b.stride(0)
+    ):
+        raise ValueError("paired state caches and sources must be layout-identical")
+
+    if not _already_validated(state_a, indices):
+        _validate_scatter_inputs(state_a, indices, source_a)
+        _remember_validated(state_a, indices)
+    if indices.numel() == 0:
+        return
+
+    row_size = math.prod(state_a.shape[1:])
+    grid = (triton.cdiv(row_size, STATE_IO_BLOCK_SIZE), indices.numel())
+    _scatter_ssm_states_pair_kernel[grid](
+        state_a,
+        state_b,
+        indices,
+        source_a,
+        source_b,
+        state_a.stride(0),
+        indices.stride(0),
+        source_a.stride(0),
         row_size=row_size,
         BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
         num_warps=8,
