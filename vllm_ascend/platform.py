@@ -1455,6 +1455,19 @@ def _setup_compile_backend(
                 "vllm::glm5next_kda_forward_with_output",
             ]
         )
+        # The RWKV7 block contains TP all-reduces and in-place recurrent-state
+        # updates. Capturing it inside a compiled piecewise graph freezes the
+        # decode-vs-prefill branch and corrupts that state, which shows up as
+        # fluent nonsense for prompts up to the largest capture size. Keep the
+        # block as an eager piecewise boundary instead; this applies at TP=1 as
+        # well, where the branch is the only hazard.
+        if (
+            vllm_config.use_v2_model_runner
+            and vllm_config.model_config is not None
+            and "RWKV7ForCausalLM" in (vllm_config.model_config.architectures or [])
+            and "vllm::rwkv7_block_forward" not in compilation_config.splitting_ops
+        ):
+            compilation_config.splitting_ops.append("vllm::rwkv7_block_forward")
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
         additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
