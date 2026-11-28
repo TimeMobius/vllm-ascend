@@ -311,11 +311,10 @@ def _can_use_kk_pre_kernel(
         return False
     if k_k.shape != k_a.shape:
         return False
-    # Skip Triton kernel for small time dimensions (T=1 decode path).
-    # For single-token decode the kernel launch overhead dominates,
-    # making the PyTorch reference faster.
-    if k.shape[0] < 4:
-        return False
+    # Small-T decode used to fall back here because the launch overhead
+    # dominated. Decode now replays a captured graph, where an extra node costs
+    # ~0.02 us, while the fused kernel replaces several elementwise launches --
+    # so the fused path wins at every batch size.
     return True
 
 
