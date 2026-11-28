@@ -437,6 +437,46 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
         assert raw_caches[name].numel() == 3 * spec.page_size_bytes
 
 
+def test_mamba_group_allocates_distinct_per_layer_state_views(monkeypatch):
+    spec = MambaSpec(block_size=2, shapes=((2, 4),), dtypes=(torch.float32,))
+    num_blocks = 3
+    layer_size = num_blocks * spec.page_size_bytes
+    layer_names = ["linear_attn.0", "linear_attn.1"]
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * layer_size,
+                layers=layer_names,
+                layer_stride=layer_size,
+                block_stride=spec.page_size_bytes,
+                offset=0,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec)],
+    )
+    vllm_config = SimpleNamespace(
+        additional_config={},
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        quant_config=None,
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
+
+    raw_caches = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
+    first_raw, second_raw = (raw_caches[name] for name in layer_names)
+    assert first_raw.numel() == second_raw.numel() == layer_size
+    assert first_raw.untyped_storage().data_ptr() == second_raw.untyped_storage().data_ptr()
+    assert second_raw.data_ptr() - first_raw.data_ptr() == layer_size
+
+    first_state = attn_utils._reshape_mamba_kv_cache(first_raw, spec)[0]
+    second_state = attn_utils._reshape_mamba_kv_cache(second_raw, spec)[0]
+    first_state[1].fill_(1)
+    assert torch.count_nonzero(second_state) == 0
+
+
 def test_mrv2_mamba_views_skip_physical_page_padding():
     spec = MambaSpec(
         block_size=1,

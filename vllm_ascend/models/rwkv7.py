@@ -59,6 +59,10 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm_ascend import envs
 from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.ops.triton.fla import fused_recurrent_rwkv7
+from vllm_ascend.ops.triton.mamba.state_index import (
+    gather_ssm_states,
+    scatter_ssm_states_,
+)
 
 # Snapshot the RWKV7 configuration once per process so the dispatch hot paths
 # never re-resolve environment variables per decode step.
@@ -1443,39 +1447,41 @@ class RWKV7Block(nn.Module, MambaBase):
         )
 
     def _get_kv_states(
-        self, slot_ids: torch.Tensor
+        self,
+        slot_ids: torch.Tensor,
+        has_initial_state: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return (
-            self.kv_cache[0].index_select(0, slot_ids),
-            self.kv_cache[1].index_select(0, slot_ids),
-            self.kv_cache[2].index_select(0, slot_ids),
+        """Gather the three state rows for ``slot_ids``.
+
+        The per-layer caches are views into one backing allocation, so rows are
+        separated by ``layer_stride`` (measured: 168960 elements for H=2560 and
+        H*D*V=163840). ``index_select`` treats such a view as a strided tensor
+        and materialises the whole backing block before extracting rows, which
+        asks for the full cache size (43 GiB here) and aborts. Reuse the GDN
+        state helper instead: it walks rows with the explicit ``stride(0)`` and
+        reads only the requested ones.
+        """
+        if has_initial_state is None:
+            has_initial_state = slot_ids.new_ones(slot_ids.shape, dtype=torch.bool)
+        else:
+            has_initial_state = has_initial_state.to(
+                device=slot_ids.device, dtype=torch.bool
+            )
+        states = (
+            gather_ssm_states(self.kv_cache[0], slot_ids, has_initial_state),
+            gather_ssm_states(self.kv_cache[1], slot_ids, has_initial_state),
+            gather_ssm_states(self.kv_cache[2], slot_ids, has_initial_state),
         )
+        return states
 
     def _get_prefill_kv_states(
         self,
         slot_ids: torch.Tensor,
         has_initial_state: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        attn_shift_state, recurrent_state, ffn_shift_state = self._get_kv_states(
-            slot_ids
-        )
-        has_initial_state = has_initial_state.to(attn_shift_state.device)
-        attn_shift_state = torch.where(
-            has_initial_state[:, None],
-            attn_shift_state,
-            torch.zeros_like(attn_shift_state),
-        )
-        recurrent_state = torch.where(
-            has_initial_state[:, None, None, None],
-            recurrent_state,
-            torch.zeros_like(recurrent_state),
-        )
-        ffn_shift_state = torch.where(
-            has_initial_state[:, None],
-            ffn_shift_state,
-            torch.zeros_like(ffn_shift_state),
-        )
-        return attn_shift_state, recurrent_state, ffn_shift_state
+        # The gather kernel already zeroes rows whose has_initial_state is
+        # False, so the three torch.where + zeros_like passes are redundant.
+        return self._get_kv_states(slot_ids, has_initial_state)
 
     @torch.compiler.disable
     def _store_kv_state(
@@ -1503,14 +1509,14 @@ class RWKV7Block(nn.Module, MambaBase):
         recurrent_state: torch.Tensor,
         ffn_shift_state: torch.Tensor,
     ) -> None:
-        self.kv_cache[0].index_copy_(
-            0, slot_ids, attn_shift_state.to(self.kv_cache[0].dtype)
+        scatter_ssm_states_(
+            self.kv_cache[0], slot_ids, attn_shift_state.to(self.kv_cache[0].dtype)
         )
-        self.kv_cache[1].index_copy_(
-            0, slot_ids, recurrent_state.to(self.kv_cache[1].dtype)
+        scatter_ssm_states_(
+            self.kv_cache[1], slot_ids, recurrent_state.to(self.kv_cache[1].dtype)
         )
-        self.kv_cache[2].index_copy_(
-            0, slot_ids, ffn_shift_state.to(self.kv_cache[2].dtype)
+        scatter_ssm_states_(
+            self.kv_cache[2], slot_ids, ffn_shift_state.to(self.kv_cache[2].dtype)
         )
 
     def _run_decode_batch(
@@ -1849,13 +1855,17 @@ class RWKV7Block(nn.Module, MambaBase):
                 and _RWKV7_CONFIG.recurrent_enabled()
                 and not cache_all
                 and self.kv_cache[1].dtype == torch.float32
-                and self.kv_cache[1].is_contiguous()
+                and self.kv_cache[1].ndim == 4
+                and self.kv_cache[1].stride(1) == self.kv_cache[1].shape[2] * self.kv_cache[1].shape[3]
+                and self.kv_cache[1].stride(2) == self.kv_cache[1].shape[3]
+                and self.kv_cache[1].stride(3) == 1
                 and decode_slot_ids.numel() == attn_metadata.num_decode_tokens
             )
             if can_use_cache_recurrent:
+                _all_init = decode_slot_ids.new_ones(decode_slot_ids.shape, dtype=torch.bool)
                 attn_shift, ffn_shift = (
-                    self.kv_cache[0].index_select(0, decode_slot_ids),
-                    self.kv_cache[2].index_select(0, decode_slot_ids),
+                    gather_ssm_states(self.kv_cache[0], decode_slot_ids, _all_init),
+                    gather_ssm_states(self.kv_cache[2], decode_slot_ids, _all_init),
                 )
                 out, vf_out, attn_shift, ffn_shift = (
                     self._run_decode_batch_with_recurrent_cache(
@@ -1890,8 +1900,10 @@ class RWKV7Block(nn.Module, MambaBase):
                 ffn_shift.to(self.kv_cache[2].dtype),
             )
             if not can_use_cache_recurrent:
-                self.kv_cache[1].index_copy_(
-                    0, decode_output_slot_ids, recurrent.to(self.kv_cache[1].dtype)
+                scatter_ssm_states_(
+                    self.kv_cache[1],
+                    decode_output_slot_ids,
+                    recurrent.to(self.kv_cache[1].dtype),
                 )
 
         prefill_req_offset = attn_metadata.num_decodes
@@ -2061,7 +2073,12 @@ def _validate_rwkv7_experimental_gates(vllm_config: VllmConfig) -> None:
 
 def _rwkv7_should_compile(vllm_config: VllmConfig) -> bool:
     _validate_rwkv7_experimental_gates(vllm_config)
-    return not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
+    if not cudagraph_mode.has_full_cudagraphs():
+        return True
+    if cudagraph_mode.has_piecewise_cudagraphs():
+        return vllm_config.use_v2_model_runner
+    return False
 
 
 @support_torch_compile(
@@ -2309,8 +2326,8 @@ class RWKV7ForCausalLM(
 
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, ...]:
-        conv, temporal = MambaStateCopyFuncCalculator.mamba1_state_copy_func()
-        return (conv, temporal, conv)
+        temporal = MambaStateCopyFuncCalculator.linear_attention_state_copy_func()[0]
+        return (temporal, temporal, temporal)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def iter_weights():

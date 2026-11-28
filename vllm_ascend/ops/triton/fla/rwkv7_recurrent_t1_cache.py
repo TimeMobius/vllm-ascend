@@ -70,15 +70,20 @@ def rwkv7_recurrent_t1_cache(
         or recurrent_cache.dtype != torch.float32
         or slot_ids.device != recurrent_cache.device
         or slot_ids.dtype != torch.long
-        or not recurrent_cache.is_contiguous()
         or not slot_ids.is_contiguous()
+        or recurrent_cache.ndim != 4
     ):
         return reference()
 
-    if recurrent_cache.ndim != 4:
-        raise ValueError("rwkv7_recurrent_t1_cache requires cache shape [S, H, D, V].")
-
     _, H, D, V = recurrent_cache.shape
+    row_contiguous = (
+        recurrent_cache.stride(1) == D * V
+        and recurrent_cache.stride(2) == V
+        and recurrent_cache.stride(3) == 1
+        and recurrent_cache.stride(0) >= H * D * V
+    )
+    if not row_contiguous:
+        return reference()
     B = slot_ids.shape[0]
     if (
         D != 64
@@ -109,6 +114,7 @@ def rwkv7_recurrent_t1_cache(
         r,
         reduce_out,
         B,
+        recurrent_cache.stride(0),
         H=H,
         D=D,
         V=V,

@@ -64,6 +64,7 @@ if HAS_TRITON:
         v_ptr,
         r_ptr,
         out_reduce_ptr,
+        cache_stride,
         H: tl.constexpr,
         D: tl.constexpr,
         V: tl.constexpr,
@@ -81,7 +82,7 @@ if HAS_TRITON:
             tl.store(out_ptr, 0.0)
             return
 
-        cache_base = cache_ptr + (slot_id * H + head_idx) * D * V
+        cache_base = cache_ptr + slot_id * cache_stride + head_idx * D * V
         state = tl.load(cache_base + d_offsets * V + v_offsets[None, :]).to(tl.float32)
         kk = tl.load(kk_ptr + scalar_base + d_offsets).to(tl.float32)
         sa = tl.sum(state * (-kk), axis=0)
@@ -113,6 +114,7 @@ if HAS_TRITON:
         r_ptr,
         out_reduce_ptr,
         B,
+        cache_stride,
         H: tl.constexpr,
         D: tl.constexpr,
         V: tl.constexpr,
@@ -148,7 +150,7 @@ if HAS_TRITON:
                     mask=valid_lane,
                 )
             else:
-                cache_base = cache_ptr + (slot_id * H + head_idx) * D * V
+                cache_base = cache_ptr + slot_id * cache_stride + head_idx * D * V
                 state = tl.load(cache_base + d_offsets * V + v_offsets[None, :]).to(tl.float32)
                 kk = tl.load(kk_ptr + scalar_base + d_offsets).to(tl.float32)
                 sa = tl.sum(state * (-kk), axis=0)

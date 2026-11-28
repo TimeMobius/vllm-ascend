@@ -1449,8 +1449,36 @@ def _allocate_kv_cache(
                     device=device,
                 )
                 tensor = _align_memory(tensor, alignment)[:tensor_size]
-            for layer_name in shared_names:
-                kv_cache_raw_tensors[layer_name] = tensor
+
+            # A Mamba KVCacheTensor packs each layer as a separate page region
+            # in one backing allocation. Each layer must receive its own byte
+            # slice before _reshape_mamba_kv_cache interprets the blocks. Passing
+            # the whole backing to every layer aliases all recurrent states; V1
+            # instead creates one layer view per descriptor entry.
+            if contains_mamba and not use_hybrid_layout:
+                for layer_idx, layer_name in enumerate(shared_names):
+                    layer_spec = layer_kv_cache_spec[layer_name]
+                    if not isinstance(layer_spec, MambaSpec):
+                        raise ValueError(f"Expected MambaSpec for {layer_name}.")
+                    layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                    if (
+                        kv_cache_tensor.block_stride != layer_spec.page_size_bytes
+                        or kv_cache_tensor.layer_stride != layer_size
+                    ):
+                        raise ValueError(
+                            f"Mamba cache descriptor for {layer_name} has layer_stride="
+                            f"{kv_cache_tensor.layer_stride}, block_stride={kv_cache_tensor.block_stride}; "
+                            f"expected {layer_size} and {layer_spec.page_size_bytes}."
+                        )
+                    start = kv_cache_tensor.offset + layer_idx * kv_cache_tensor.layer_stride
+                    end = start + layer_size
+                    if end > tensor.numel():
+                        raise ValueError(f"Mamba cache view for {layer_name} exceeds its layer region.")
+                    kv_cache_raw_tensors[layer_name] = tensor[start:end]
+            else:
+                # Hybrid layouts are handled by the contiguous-view branch above.
+                for layer_name in shared_names:
+                    kv_cache_raw_tensors[layer_name] = tensor
             continue
         assert isinstance(example_spec, AttentionSpec)
 

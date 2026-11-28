@@ -28,7 +28,7 @@ from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 from vllm.v1.worker.gpu.input_batch import InputBuffers
@@ -66,7 +66,7 @@ def collect_sorted_captured_token_sizes(capture_descs: dict) -> list[int]:
 
 def _get_graph_update_backend(
     attn_groups: list[list[AttentionGroup]],
-) -> type[AttentionBackend]:
+) -> type[AttentionBackend] | None:
     for groups in attn_groups:
         for group in groups:
             backend = group.backend
@@ -77,6 +77,8 @@ def _get_graph_update_backend(
                 continue
             if impl_cls is not None:
                 return backend
+    if attn_groups and all(isinstance(group.kv_cache_spec, MambaSpec) for groups in attn_groups for group in groups):
+        return None
     raise RuntimeError("No executable attention backend is available for full-graph parameter updates.")
 
 
@@ -122,6 +124,8 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         assert self.update_stream is not None
         with set_current_vllm_config(self.vllm_config):
             attn_backend = _get_graph_update_backend(self.model_runner.attn_groups)
+        if attn_backend is None:
+            return super().run_fullgraph(desc)
         attn_metadata = self.model_runner.model_state.attn_metadata
 
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
