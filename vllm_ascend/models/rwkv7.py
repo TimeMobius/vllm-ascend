@@ -66,11 +66,10 @@ _RWKV7_CONFIG = envs.resolve_rwkv7_config()
 
 LOG_DECAY_SCALE = -0.6065306597126334
 RWKV7_RUNTIME_DTYPE = torch.float32
-# Experimental RWKV7 integrations retained for validation. They are disabled
-# by default: explicit opt-in currently crashes deep in capture/model-state
-# setup, so validation rejects it early with a clear NotImplementedError.
+# Experimental RWKV7 integrations retained for validation. Breakable cudagraph
+# capture crashes deep in setup, so validation rejects it early with a clear
+# NotImplementedError instead of failing mid-capture.
 _RWKV7_BREAKABLE_CUDAGRAPH_SUPPORTED: Final = False
-_RWKV7_MRV2_SUPPORTED: Final = False
 EPILOGUE_ROWS_CANDIDATES: Final = (1, 2, 4, 8, 16)
 EPILOGUE_ROWS_CALIBRATED_HEADS: Final = 16
 # Each tuple is (ROWS, polynomial coefficients), fitted from the NPU sweep in
@@ -2045,10 +2044,8 @@ class RWKV7Block(nn.Module, MambaBase):
 def _validate_rwkv7_experimental_gates(vllm_config: VllmConfig) -> None:
     """Reject experimental RWKV7 integrations before they crash deep in setup.
 
-    Breakable CUDAGraph capture and the MRV2 model-state route are retained for
-    validation, but RWKV7 fails late: breakable capture does not proxy
-    ``set_attn_backend``, and MRV2 relies on unverified FULL_AND_PIECEWISE
-    compilation and state contracts. Fail at the earliest compile/model-load
+    Breakable CUDAGraph capture is retained for validation but fails late: it
+    does not proxy ``set_attn_backend``. Fail at the earliest compile/model-load
     decision boundary so operators get a clear error instead of a deep crash.
     """
     if (
@@ -2061,13 +2058,6 @@ def _validate_rwkv7_experimental_gates(vllm_config: VllmConfig) -> None:
             "model runner. Unset VLLM_USE_BREAKABLE_CUDAGRAPH to use the default "
             "graph mode."
         )
-    if vllm_config.use_v2_model_runner and not _RWKV7_MRV2_SUPPORTED:
-        raise NotImplementedError(
-            "RWKV7 does not support the v2 model runner (VLLM_USE_V2_MODEL_RUNNER): "
-            "its FULL_AND_PIECEWISE compilation and model-state contracts are not "
-            "verified. Unset VLLM_USE_V2_MODEL_RUNNER to use the default model runner."
-        )
-
 
 def _rwkv7_should_compile(vllm_config: VllmConfig) -> bool:
     _validate_rwkv7_experimental_gates(vllm_config)
