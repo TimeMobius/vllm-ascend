@@ -10,11 +10,13 @@ generation EOS set is rebuilt from ChatML control tokens (``<|im_end|>`` /
 from typing import Any
 
 from vllm.config import VllmConfig
-from vllm.entrypoints.chat_utils import (
-    ChatCompletionMessageParam,
-    ConversationMessage,
+from vllm.renderers.chat_utils import (
     parse_chat_messages,
     parse_chat_messages_async,
+)
+from vllm.renderers.chat_utils.types import (
+    ChatCompletionMessageParam,
+    ConversationMessage,
 )
 from vllm.renderers.base import BaseRenderer
 from vllm.renderers.inputs import DictPrompt

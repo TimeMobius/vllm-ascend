@@ -25,7 +25,7 @@ from typing import Any, cast, overload
 import regex as re
 from transformers import BatchEncoding
 from transformers.utils import chat_template_utils as hf_chat_utils
-from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
+from vllm.renderers.chat_utils.types import ChatCompletionMessageParam
 from vllm.logger import init_logger
 from vllm.tokenizers.protocol import TokenizerLike
 

@@ -1,0 +1,81 @@
+{
+  "RWKV7AltRecurrent": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "r",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "w",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "kk",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "a",
+          "index": 5,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "initial_state",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "final_state",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "RWKV7AltRecurrent/d=0,p=1/0,2/0,2/0,2/0,2/0,2/0,2/0,2/0,2",
+          "RWKV7AltRecurrent/d=0,p=0/0,2/0,2/0,2/0,2/0,2/0,2/0,2/0,2",
+          "RWKV7AltRecurrent/d=1,p=1/0,2/0,2/0,2/0,2/0,2/0,2/0,2/0,2",
+          "RWKV7AltRecurrent/d=1,p=0/0,2/0,2/0,2/0,2/0,2/0,2/0,2/0,2"
+        ],
+        "binPath": "ascend910b/rwkv7_alt_recurrent/RWKV7AltRecurrent_de89162630014e5e687f09aebdbac53b.o",
+        "jsonPath": "ascend910b/rwkv7_alt_recurrent/RWKV7AltRecurrent_de89162630014e5e687f09aebdbac53b.json"
+      }
+    ]
+  }
+}
