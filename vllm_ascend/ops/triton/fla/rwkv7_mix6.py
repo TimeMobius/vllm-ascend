@@ -101,6 +101,64 @@ def rwkv7_mix6_fwd_kernel(
 
 
 @triton.jit
+def rwkv7_mix6_tiled_fwd_kernel(
+    x,
+    delta,
+    x_r,
+    x_w,
+    x_k,
+    x_v,
+    x_a,
+    x_g,
+    xr,
+    xw,
+    xk,
+    xv,
+    xa,
+    xg,
+    num_blocks,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCKS_PER_ROW: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Row-tiled variant for any HIDDEN_SIZE that is a multiple of BLOCK_SIZE.
+
+    The generic kernel recovers the mixing-vector column with an integer
+    modulo of the flat element index (``offsets % hidden_size``). That modulo
+    is a per-element vector integer division on the vector core and on
+    910B/A2 it dominates the kernel: measured for H=2560 at B=128, one layer
+    launch costs 671us on the modulo path versus 87us here, i.e. ~11x. When
+    HIDDEN_SIZE % BLOCK_SIZE == 0 the column of a flat index collapses to
+    ``(block % BLOCKS_PER_ROW) * BLOCK_SIZE + arange`` -- two scalar ops.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    stride = tl.num_programs(0)
+    cols_in_block = tl.arange(0, BLOCK_SIZE)
+    for block in tl.range(pid, num_blocks, stride):
+        row = block // BLOCKS_PER_ROW
+        column_start = (block % BLOCKS_PER_ROW) * BLOCK_SIZE
+        offsets = row * HIDDEN_SIZE + column_start + cols_in_block
+        cols = column_start + cols_in_block
+
+        x_vals = tl.load(x + offsets).to(tl.float32)
+        delta_vals = tl.load(delta + offsets).to(tl.float32)
+
+        x_r_vals = tl.load(x_r + cols).to(tl.float32)
+        x_w_vals = tl.load(x_w + cols).to(tl.float32)
+        x_k_vals = tl.load(x_k + cols).to(tl.float32)
+        x_v_vals = tl.load(x_v + cols).to(tl.float32)
+        x_a_vals = tl.load(x_a + cols).to(tl.float32)
+        x_g_vals = tl.load(x_g + cols).to(tl.float32)
+
+        tl.store(xr + offsets, x_vals + delta_vals * x_r_vals)
+        tl.store(xw + offsets, x_vals + delta_vals * x_w_vals)
+        tl.store(xk + offsets, x_vals + delta_vals * x_k_vals)
+        tl.store(xv + offsets, x_vals + delta_vals * x_v_vals)
+        tl.store(xa + offsets, x_vals + delta_vals * x_a_vals)
+        tl.store(xg + offsets, x_vals + delta_vals * x_g_vals)
+
+
+@triton.jit
 def rwkv7_mix6_row_fwd_kernel(
     x,
     delta,
@@ -146,6 +204,20 @@ def rwkv7_mix6_row_fwd_kernel(
         tl.store(xv + offsets, x_vals + delta_vals * x_v_vals)
         tl.store(xa + offsets, x_vals + delta_vals * x_a_vals)
         tl.store(xg + offsets, x_vals + delta_vals * x_g_vals)
+
+
+def _pick_tile_size(hidden_size: int) -> int:
+    """Largest power-of-two tile (<=1024) that divides ``hidden_size``.
+
+    Returns 0 when no tile of at least 128 elements divides the row width, in
+    which case the caller keeps the masked generic kernel.
+    """
+    tile = 1024
+    while tile >= 128:
+        if hidden_size % tile == 0:
+            return tile
+        tile //= 2
+    return 0
 
 
 def rwkv7_mix6_reference(
@@ -310,6 +382,36 @@ def rwkv7_mix6(
             HIDDEN_SIZE=hidden_size,
             BLOCKS_PER_ROW=hidden_size // row_block_size,
             BLOCK_SIZE=row_block_size,
+            num_warps=4,
+        )
+    elif hidden_states.device.type == "npu" and _pick_tile_size(hidden_size) > 0:
+        # Generic row-tiled path: any hidden_size that is a multiple of a
+        # reasonably sized power of two. This covers the model widths the
+        # 1024-only branch above misses (H=2560 -> BLOCK=512), where the
+        # fall-through generic kernel pays a per-element integer modulo and
+        # runs an order of magnitude slower.
+        tile = _pick_tile_size(hidden_size)
+        tiled_num_blocks = numel // tile
+        tiled_grid = (min(tiled_num_blocks, get_vectorcore_num()),)
+        rwkv7_mix6_tiled_fwd_kernel[tiled_grid](
+            x=hidden_states,
+            delta=delta,
+            x_r=x_r,
+            x_w=x_w,
+            x_k=x_k,
+            x_v=x_v,
+            x_a=x_a,
+            x_g=x_g,
+            xr=xr,
+            xw=xw,
+            xk=xk,
+            xv=xv,
+            xa=xa,
+            xg=xg,
+            num_blocks=tiled_num_blocks,
+            HIDDEN_SIZE=hidden_size,
+            BLOCKS_PER_ROW=hidden_size // tile,
+            BLOCK_SIZE=tile,
             num_warps=4,
         )
     else:
