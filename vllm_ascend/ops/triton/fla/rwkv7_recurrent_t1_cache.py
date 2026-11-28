@@ -9,6 +9,14 @@ from vllm_ascend import envs
 __all__ = ["rwkv7_recurrent_t1_cache"]
 
 
+def _is_capturing() -> bool:
+    """Whether an ACL graph capture is in progress on the current stream."""
+    try:
+        return bool(torch.npu.is_current_stream_capturing())
+    except Exception:  # pragma: no cover - torch_npu without the API
+        return False
+
+
 def rwkv7_recurrent_t1_cache(
     recurrent_cache: torch.Tensor,
     slot_ids: torch.Tensor,
@@ -35,7 +43,10 @@ def rwkv7_recurrent_t1_cache(
             device=recurrent_cache.device,
             dtype=torch.float32,
         )
-        if not torch.any(valid_slots):
+        # A device-to-host sync here is illegal while the stream is captured,
+        # so only take the fast exit outside capture; under capture the
+        # zero-length index_select below is already a no-op.
+        if not _is_capturing() and not torch.any(valid_slots):
             return reduce_out
         valid_slot_ids = slot_ids[valid_slots]
         state = recurrent_cache.index_select(0, valid_slot_ids)
