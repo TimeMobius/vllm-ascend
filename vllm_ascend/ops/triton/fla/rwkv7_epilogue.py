@@ -21,7 +21,14 @@
 # mypy: ignore-errors
 
 import torch
+from functools import lru_cache
+
 from vllm.triton_utils import HAS_TRITON, tl, triton
+
+from vllm_ascend.ops.triton.triton_utils import (
+    get_vectorcore_num,
+    init_device_properties_triton,
+)
 
 MAX_GRID_DIM = 65535
 
@@ -113,6 +120,94 @@ def rwkv7_lnx_rkvres_xg_fwd_kernel(
             (y * g_vals).to(out.dtype.element_ty),
             mask=row_mask_v,
         )
+
+
+@triton.jit(do_not_specialize=["eps"])
+def rwkv7_lnx_rkvres_xg_2d_kernel(
+    recurrent_output,
+    r,
+    k,
+    v,
+    r_k,
+    weight,
+    bias,
+    g,
+    out,
+    row_start,
+    num_rows,
+    num_heads,
+    head_dim,
+    eps,
+    HEAD_V: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    ROWS: tl.constexpr,
+    NUM_ROWS: tl.constexpr,
+    GATE_STRIDE: tl.constexpr,
+):
+    """Row-grouped variant of the epilogue: ROWS token-head rows per tile.
+
+    The scalar-row kernel below takes ONE token-head row per loop iteration
+    and runs grid = num_tokens*num_heads programs. At B=128 that is 5120
+    programs over 40 vector cores -> 128 serial iterations per core, each a
+    separate 64-wide load/normalise/store, so the kernel is dominated by
+    per-iteration scalar work rather than by the data it moves (175us for
+    3.1MB = 18 GB/s on a ~800 GB/s part).
+
+    This variant processes ROWS rows at once in a 2D tile, so the
+    per-row normalisation becomes a vector reduction over axis 1 and the
+    launch collapses to num_rows/ROWS tiles. Numerically identical: the same
+    sum/rsqrt/affine order over the same 64 lanes.
+    """
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0)
+    ncol = tl.arange(0, HEAD_V)
+    kcol = tl.arange(0, BLOCK_K)
+    lanes = tl.arange(0, ROWS)
+    gate_stride = num_heads * HEAD_V
+
+    for tile in tl.range(pid, NUM_ROWS // ROWS, stride):
+        rows = row_start + tile * ROWS + lanes
+
+        head = rows % num_heads
+        tok = rows // num_heads
+
+        head_v = head[:, None] * HEAD_V + ncol[None, :]
+        head_k = head[:, None] * head_dim + kcol[None, :]
+        value_base = rows[:, None] * HEAD_V + ncol[None, :]
+        key_base = rows[:, None] * head_dim + kcol[None, :]
+        gate_base = tok[:, None] * gate_stride + head_v
+
+        x_vals = tl.load(recurrent_output + value_base).to(tl.float32)
+        mean = tl.sum(x_vals, axis=1) / HEAD_V
+        centered = x_vals - mean[:, None]
+        var = tl.sum(centered * centered, axis=1) / HEAD_V
+        rstd = tl.rsqrt(var + eps)
+
+        r_vals = tl.load(r + key_base).to(tl.float32)
+        k_vals = tl.load(k + key_base).to(tl.float32)
+        r_k_vals = tl.load(r_k + head_k).to(tl.float32)
+        correction_scale = tl.sum(r_vals * k_vals * r_k_vals, axis=1)
+
+        v_vals = tl.load(v + value_base).to(tl.float32)
+        weight_vals = tl.load(weight + head_v).to(tl.float32)
+        bias_vals = tl.load(bias + head_v).to(tl.float32)
+        g_vals = tl.load(g + gate_base).to(tl.float32)
+
+        y = centered * rstd[:, None] * weight_vals + bias_vals + correction_scale[:, None] * v_vals
+        tl.store(out + gate_base, (y * g_vals).to(out.dtype.element_ty))
+
+
+@lru_cache(maxsize=512)
+def _next_pow2_cached(value: int) -> int:
+    return triton.next_power_of_2(value)
+
+
+def _epilogue_rows_per_tile(total_rows: int) -> int:
+    """Pick a token-head rows-per-program tile for the 2D epilogue kernel."""
+    for tile in (8, 4, 2):
+        if total_rows % tile == 0:
+            return tile
+    return 1
 
 
 def rwkv7_lnx_rkvres_xg(
@@ -213,9 +308,12 @@ def rwkv7_lnx_rkvres_xg(
             output_dtype=output_dtype,
         )
 
-    # Compute block sizes
-    block_k = triton.next_power_of_2(head_dim)
-    block_v = triton.next_power_of_2(head_v_dim)
+    # Compute block sizes. ``triton.next_power_of_2`` costs ~3.5us per call on
+    # this stack, and this wrapper runs once per layer per decode step, so the
+    # lookup is memoised; head_dim/head_v_dim take a handful of distinct
+    # values per model.
+    block_k = _next_pow2_cached(head_dim)
+    block_v = _next_pow2_cached(head_v_dim)
 
     # Fallback for large block sizes (same threshold as upstream: 1024)
     if block_k > 1024 or block_v > 1024:
@@ -239,9 +337,49 @@ def rwkv7_lnx_rkvres_xg(
         dtype=output_dtype,
     )
 
+    total_rows = num_tokens * num_heads
+
+    # Vector-core-friendly path: group several token-head rows per program.
+    # Only when the row count divides evenly into tiles and the head geometry
+    # matches the [64, 64] decode shape the kernel is tuned for.
+    if (
+        head_dim == 64
+        and head_v_dim == 64
+        and effective_rows == 1
+        and num_heads > 0
+        and num_heads <= (1 << 20)
+        and recurrent_output.device.type == "npu"
+    ):
+        tile_rows = _epilogue_rows_per_tile(total_rows)
+        if tile_rows > 0 and total_rows % tile_rows == 0:
+            init_device_properties_triton()
+            grid = (min(total_rows // tile_rows, get_vectorcore_num()),)
+            rwkv7_lnx_rkvres_xg_2d_kernel[grid](
+                recurrent_output,
+                r,
+                k,
+                v,
+                r_k,
+                weight,
+                bias,
+                g,
+                out,
+                0,
+                total_rows,
+                num_heads,
+                head_dim,
+                eps,
+                HEAD_V=head_v_dim,
+                BLOCK_K=block_k,
+                ROWS=tile_rows,
+                NUM_ROWS=total_rows,
+                GATE_STRIDE=local_value_dim,
+                num_warps=4,
+            )
+            return out
+
     # Launch kernel
     num_warps = 2 if effective_rows >= 8 and max(block_k, block_v) <= 64 else 4 if max(block_k, block_v) <= 64 else 8
-    total_rows = num_tokens * num_heads
     for row_start in range(0, total_rows, MAX_GRID_DIM):
         chunk_rows = min(MAX_GRID_DIM, total_rows - row_start)
         grid_rows = (chunk_rows + effective_rows - 1) // effective_rows

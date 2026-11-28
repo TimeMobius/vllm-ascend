@@ -6,7 +6,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 # Rows per program for the grouped cache kernel; shrinks the launch grid from
 # (B, H) to (ceil(B / BLOCK_B_CACHE), H) at BLOCK_B_CACHE rows per program.
-BLOCK_B_CACHE: int = 4
+BLOCK_B_CACHE: int = 1
 
 if HAS_TRITON:
 
