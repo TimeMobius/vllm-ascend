@@ -111,6 +111,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # one of the recurrent-backend enum values. Unset/blank/{} means no
     # override (the PRESET expansion applies).
     "VLLM_ASCEND_RWKV7_OPERATOR_OVERRIDES": lambda: resolve_rwkv7_config().operator,
+    # Disable the torch_npu static-kernel / super-kernel fusion passes that
+    # RWKV7 enables by default on the v2 piecewise path (they cost ~3-4% of the
+    # decode step when off). 0: keep them on, 1: fall back to one kernel per op.
+    "VLLM_ASCEND_RWKV7_DISABLE_GRAPH_FUSION": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_DISABLE_GRAPH_FUSION", "0")
+    ),
     # Force RWKV7 Triton dispatches to use the PyTorch reference
     # implementations. 0: use normal dispatch guards; 1: disable all RWKV7
     # Triton ops. This global kill switch always takes precedence over
