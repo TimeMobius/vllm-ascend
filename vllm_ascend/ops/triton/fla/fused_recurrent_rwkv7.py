@@ -223,7 +223,10 @@ def _prepare_state_tensors(
 
     hc = None
     if output_checkpoint_states:
-        num_checkpoints = int(checkpoint_offsets[-1].item())
+        # ``checkpoint_offsets[-1]`` equals the number of checkpoint rows, which
+        # the host already knows from ``checkpoint_positions``; ``.item()`` here
+        # would force a device->host sync on every layer of the prefill step.
+        num_checkpoints = checkpoint_positions.numel()
         hc = r.new_empty((num_checkpoints, H, K, V), dtype=torch.float32)
 
     return h0, ht, hc
@@ -335,7 +338,10 @@ def fused_recurrent_rwkv7(
                 "`checkpoint_positions` and `checkpoint_offsets` are required "
                 "when `output_checkpoint_states=True`."
             )
-        num_checkpoints = int(checkpoint_offsets[-1].item())
+        # Same invariant as ``_prepare_state_tensors``: offsets[-1] is the
+        # total checkpoint count, i.e. ``checkpoint_positions.numel()``. Using
+        # the host-side length avoids a per-layer device->host sync.
+        num_checkpoints = checkpoint_positions.numel()
         hc = r.new_empty((num_checkpoints, H, K, V), dtype=torch.float32)
 
     # Grid: (triton.cdiv(V, BV), N * H)
