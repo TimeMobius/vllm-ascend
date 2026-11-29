@@ -117,6 +117,15 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_RWKV7_DISABLE_GRAPH_FUSION": lambda: int(
         os.getenv("VLLM_ASCEND_RWKV7_DISABLE_GRAPH_FUSION", "0")
     ),
+    # Cube layout for unquantized (bf16/fp16) linear weights.
+    # 1 (default): weights with both dimensions above 2560 (the FFN pair and
+    # lm_head) are stored in FRACTAL_NZ, which is 17% faster than the ND
+    # default for decode-shaped GEMMs; narrow and square ones keep the legacy
+    # layout, where NZ measures 4% slower. This is a pure storage permutation,
+    # so the matmul output stays bit-identical. 0: legacy ND / weight_nz_mode.
+    "VLLM_ASCEND_LINEAR_WEIGHT_LAYOUT": lambda: int(
+        os.getenv("VLLM_ASCEND_LINEAR_WEIGHT_LAYOUT", "1")
+    ),
     # Force RWKV7 Triton dispatches to use the PyTorch reference
     # implementations. 0: use normal dispatch guards; 1: disable all RWKV7
     # Triton ops. This global kill switch always takes precedence over

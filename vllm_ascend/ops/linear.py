@@ -22,9 +22,11 @@ AscendRowParallelLinear and AscendColumnParallelLinear.
 
 import torch
 import torch.nn as nn
+import torch_npu
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
+from vllm.logger import logger
 from vllm.model_executor.layers.linear import (  # noqa
     WEIGHT_LOADER_V2_SUPPORTED,
     ColumnParallelLinear,
@@ -40,10 +42,79 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
+import vllm_ascend.envs as envs
+from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
-from vllm_ascend.utils import maybe_trans_nz, vllm_version_is
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz, vllm_version_is
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
+
+# ---------------------------------------------------------------------------
+# Cube layout for unquantized (bf16/fp16) linear weights.
+#
+# The Ascend cube can consume the weight of ``x @ W^T`` either as plain ND or
+# as FRACTAL_NZ, and which one wins depends on the shape (measured on 910B3
+# with 32 cold weights, at B=1, B=128 and B=2048):
+#
+#   FFN key    [128,2560]x[10240,2560]: ND 63.2 us -> NZ 52.7 us  (-17%)
+#   FFN value  [128,10240]x[2560,10240]: ND 58.1 us -> NZ 48.0 us  (-17%)
+#   lm_head    [128,2560]x[65536,2560]: ND 443 us   -> NZ 370 us   (-17%)
+#   r/k/v/o    [128,2560]x[2560,2560]:  ND 31.0 us  -> NZ 32.3 us  (+4%)
+#   LoRA ranks 64/96/320:               ND 29.6 us  -> NZ 30.7 us  (+4%)
+#
+# So NZ pays off for the wide projections and costs a little on the narrow and
+# square ones. ``weight_nz_mode`` cannot express that split: its bf16 policy is
+# all-or-nothing (mode 1 = never, mode 2 = everything). This selector keeps the
+# legacy layout for the small matrices and forces NZ above the measured
+# crossover. FRACTAL_NZ is a pure storage permutation, so the matmul result is
+# bit-identical to the ND path (verified per shape with ``torch.equal``).
+#
+# Storing the small matrices K-major ([K, N], dropping transposeB) is a further
+# 18-21% per isolated kernel, but it measures 3-7% slower on the whole decode
+# step at B=1/16/64: the explicit ``matmul`` on a [K, N] weight is a different
+# graph node and loses the cross-op fusion the ND ``linear`` chain gets. Ruled
+# out and deliberately not implemented.
+# ---------------------------------------------------------------------------
+NZ_LAYOUT_MIN_DIM = 2560
+# aclnnMatmulWeightNZ rejects n=1/k=1 and pads tiny operands badly; stay legacy.
+LAYOUT_MIN_DIM = 16
+
+
+def select_weight_layout(weight: torch.Tensor) -> str:
+    """Return the cube layout for an unquantized weight ("legacy" = unchanged)."""
+    if not envs.VLLM_ASCEND_LINEAR_WEIGHT_LAYOUT:
+        return "legacy"
+    if weight.dim() != 2 or weight.is_meta:
+        return "legacy"
+    if weight.dtype not in (torch.bfloat16, torch.float16):
+        return "legacy"
+    if is_310p():
+        # 310P already forces FRACTAL_NZ for every supported weight.
+        return "legacy"
+    n, k = weight.shape
+    if n < LAYOUT_MIN_DIM or k < LAYOUT_MIN_DIM:
+        return "legacy"
+    if n <= NZ_LAYOUT_MIN_DIM and k <= NZ_LAYOUT_MIN_DIM:
+        return "legacy"
+    return "nz"
+
+
+def repack_unquantized_weight(layer: torch.nn.Module) -> torch.Tensor:
+    """Repack ``layer.weight`` into the selected layout and record the choice."""
+    weight = layer.weight.data
+    layout = select_weight_layout(weight)
+    if layout == "legacy":
+        return maybe_trans_nz(weight)
+    weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
+    layer._ascend_gemm_weight_layout = layout
+    logger.info_once(
+        "unquantized linear weight layout: first shape (n=%d, k=%d) -> %s",
+        weight.shape[0],
+        weight.shape[1],
+        layout,
+        scope="global",
+    )
+    return weight
 
 
 def unquantized_gemm(
@@ -124,7 +195,7 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             # matrix has n=1 or k=1. Keep scalar gates such as Qwen MoE's
             # shared_expert_gate in ND format, leaving non-310P policy intact.
             if not keep_nd_weight:
-                layer.weight.data = maybe_trans_nz(layer.weight.data)
+                layer.weight.data = repack_unquantized_weight(layer)
 
         # DSV4 wo_a is consumed by npu_transpose_batchmatmul in the 3D layout
         # [n_local_groups, hidden_size, o_lora_rank]. Reshape it here so it
