@@ -7,6 +7,12 @@ This module provides Triton kernels for FLA operations adapted for Ascend NPUs,
 including chunk, recurrent, and gating operations.
 """
 
+from vllm_ascend.ops.triton.fla.fused_recurrent_rwkv7 import (
+    fused_recurrent_rwkv7,
+)
+from vllm_ascend.ops.triton.fla.fused_recurrent_rwkv7_ref import (
+    rwkv7_recurrent_reference_with_checkpoints,
+)
 from vllm_ascend.ops.triton.fla.rwkv7_epilogue import (
     rwkv7_lnx_rkvres_xg,
     rwkv7_lnx_rkvres_xg_reference,
@@ -26,10 +32,4 @@ from vllm_ascend.ops.triton.fla.rwkv7_postproj import (
     rwkv7_gates_reference,
     rwkv7_sqrelu,
     rwkv7_sqrelu_reference,
-)
-from vllm_ascend.ops.triton.fla.fused_recurrent_rwkv7 import (
-    fused_recurrent_rwkv7,
-)
-from vllm_ascend.ops.triton.fla.fused_recurrent_rwkv7_ref import (
-    rwkv7_recurrent_reference_with_checkpoints,
 )
