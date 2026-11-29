@@ -20,6 +20,8 @@ AscendMergedColumnParallelLinear, AscendMergedColumnParallelLinear,
 AscendRowParallelLinear and AscendColumnParallelLinear.
 """
 
+import time
+
 import torch
 import torch.nn as nn
 import torch_npu
@@ -69,20 +71,65 @@ from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
 # crossover. FRACTAL_NZ is a pure storage permutation, so the matmul result is
 # bit-identical to the ND path (verified per shape with ``torch.equal``).
 #
-# Storing the small matrices K-major ([K, N], dropping transposeB) is a further
-# 18-21% per isolated kernel, but it measures 3-7% slower on the whole decode
-# step at B=1/16/64: the explicit ``matmul`` on a [K, N] weight is a different
-# graph node and loses the cross-op fusion the ND ``linear`` chain gets. Ruled
-# out and deliberately not implemented.
+# Storing the small matrices K-major ([K, N], dropping transposeB) removes the
+# transposed-B tiling from the cube's point of view. It is the one layout that
+# *looks* faster in an isolated eager benchmark (15% for the square 2560x2560
+# shape) and is nevertheless a loss, so the modes stay here, default off, as
+# measured evidence rather than as an option.
+#
+# Measurements at B=128 decode on 910B3 (Xiaoke-5-3B, 32 layers):
+#   * eager per-op wall clock is host-dispatch bound at these shapes: every
+#     aclnn call costs ~29 us of issue time whatever the shape (a plain add is
+#     22 us), while the same GEMMs back-to-back in one ACL graph replay run at
+#     16-17 us. Isolated eager numbers therefore rank launch cost, not kernel
+#     cost; use ACL-graph replay with cold, distinct weights instead.
+#   * ACL-graph replay of 32 layers x (4 square + 8 LoRA) GEMMs: legacy ND
+#     3.85 ms, K-major ND 4.66 ms (+21%), K-major NZ 4.63 ms (+20%); the same
+#     chain restricted to the square projections is a wash over 4-layer bursts.
+#   * in service (paired boots, itl_b B=16/64/128): legacy 14.8/21.6/31.3 ms,
+#     K-major square 15.7/22.5/32.3 ms (+2.4% at B=128, outside the 1-2%
+#     boot-to-boot drift). K-major for the LoRA ranks is worse still.
+# The reason is device-side: the square GEMM is MTE2-bound, and aclnn's
+# transposed-B ND form is already the best operand-load path. Modes:
+#
+#   0 legacy ND            4 K-major (ND)       square only
+#   1 wide NZ (default)    5 K-major (ND)       LoRA only
+#   2 K-major (ND)  all    6 K-major (NZ)       square only
+#   3 K-major (NZ)  all    7 K-major (NZ)       LoRA only
+#
+# "all" means every weight of the narrow/square family (the square r/k/v/o
+# projections and the LoRA rank GEMMs). Wide weights keep FRACTAL_NZ in every
+# mode, since that is worth 17% and is unrelated to the K-major question.
 # ---------------------------------------------------------------------------
 NZ_LAYOUT_MIN_DIM = 2560
 # aclnnMatmulWeightNZ rejects n=1/k=1 and pads tiny operands badly; stay legacy.
 LAYOUT_MIN_DIM = 16
 
 
+#: mode -> (apply to square matrices, apply to narrow/LoRA matrices, use NZ)
+_KM_MAJOR_MODES: dict[int, tuple[bool, bool, bool]] = {
+    2: (True, True, False),
+    3: (True, True, True),
+    4: (True, False, False),
+    5: (False, True, False),
+    6: (True, False, True),
+    7: (False, True, True),
+}
+
+
+def _select_km_major(n: int, k: int, mode: int) -> str:
+    """Pick the K-major layout for a narrow/square weight, if the mode asks for it."""
+    square, narrow, use_nz = _KM_MAJOR_MODES.get(mode, (False, False, False))
+    wanted = square if n == k else narrow
+    if not wanted:
+        return "legacy"
+    return "kn_nz" if use_nz else "kn"
+
+
 def select_weight_layout(weight: torch.Tensor) -> str:
     """Return the cube layout for an unquantized weight ("legacy" = unchanged)."""
-    if not envs.VLLM_ASCEND_LINEAR_WEIGHT_LAYOUT:
+    mode = envs.VLLM_ASCEND_LINEAR_WEIGHT_LAYOUT
+    if not mode:
         return "legacy"
     if weight.dim() != 2 or weight.is_meta:
         return "legacy"
@@ -95,22 +142,38 @@ def select_weight_layout(weight: torch.Tensor) -> str:
     if n < LAYOUT_MIN_DIM or k < LAYOUT_MIN_DIM:
         return "legacy"
     if n <= NZ_LAYOUT_MIN_DIM and k <= NZ_LAYOUT_MIN_DIM:
-        return "legacy"
+        return _select_km_major(n, k, mode)
     return "nz"
+
+
+def _kn_major_gemm_impl(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    out = torch.matmul(x, weight)
+    if bias is not None:
+        out = out + bias
+    return out
 
 
 def repack_unquantized_weight(layer: torch.nn.Module) -> torch.Tensor:
     """Repack ``layer.weight`` into the selected layout and record the choice."""
     weight = layer.weight.data
     layout = select_weight_layout(weight)
+    n, k = weight.shape if weight.dim() == 2 else (-1, -1)
     if layout == "legacy":
+        if hasattr(layer, "_ascend_gemm_weight_layout"):
+            del layer._ascend_gemm_weight_layout
         return maybe_trans_nz(weight)
-    weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
+    if layout in ("kn", "kn_nz"):
+        # K-major: [K, N], so ``x @ weight`` needs no transposed-B tiling.
+        weight = weight.t().contiguous()
+        if layout == "kn_nz":
+            weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
+    else:
+        weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
     layer._ascend_gemm_weight_layout = layout
     logger.info_once(
         "unquantized linear weight layout: first shape (n=%d, k=%d) -> %s",
-        weight.shape[0],
-        weight.shape[1],
+        n,
+        k,
         layout,
         scope="global",
     )
@@ -140,6 +203,54 @@ direct_register_custom_op(
     mutates_args=[],
     dispatch_key="PrivateUse1",
 )
+
+
+def unquantized_gemm_kn(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``x @ weight`` for a weight stored K-major ([K, N]); bias is broadcast."""
+    return _kn_major_gemm_impl(x, weight, bias)
+
+
+def unquantized_gemm_kn_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[1]))
+
+
+direct_register_custom_op(
+    op_name="unquantized_gemm_kn",
+    op_func=unquantized_gemm_kn,
+    fake_impl=unquantized_gemm_kn_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+_GEMM_APPLY_COUNT = 0
+_GEMM_APPLY_LOG = 0
+_GEMM_APPLY_TRACE = bool(envs.VLLM_ASCEND_DEBUG_GEMM_APPLY)
+
+
+def _maybe_count_unquantized_gemm() -> None:
+    """Debug aid: shows which GEMM calls happen at runtime instead of at capture.
+
+    Enabled by VLLM_ASCEND_DEBUG_GEMM_APPLY=1. A captured decode step never
+    reaches ``apply()``, so during load the counter advances only for the
+    non-captured prefill path (~1 prefill x 384 GEMMs per second at c32) and
+    stands still for pure decode. That is how the "decode is fully captured"
+    claim in the commit message was checked.
+    """
+    global _GEMM_APPLY_COUNT, _GEMM_APPLY_LOG
+    _GEMM_APPLY_COUNT += 1
+    now = int(time.time())
+    if now != _GEMM_APPLY_LOG:
+        _GEMM_APPLY_LOG = now
+        logger.info("DEBUG_GEMM_APPLY: %d apply() calls so far", _GEMM_APPLY_COUNT)
 
 
 def _should_keep_nd_for_compatibility_weight(weight: torch.Tensor) -> bool:
@@ -211,6 +322,10 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if _GEMM_APPLY_TRACE:
+            _maybe_count_unquantized_gemm()
+        if getattr(layer, "_ascend_gemm_weight_layout", "legacy") in ("kn", "kn_nz"):
+            return torch.ops.vllm.unquantized_gemm_kn(x, layer.weight, bias)
         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
 
 

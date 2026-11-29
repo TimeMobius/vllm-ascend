@@ -123,8 +123,17 @@ env_variables: dict[str, Callable[[], Any]] = {
     # default for decode-shaped GEMMs; narrow and square ones keep the legacy
     # layout, where NZ measures 4% slower. This is a pure storage permutation,
     # so the matmul output stays bit-identical. 0: legacy ND / weight_nz_mode.
+    # 2-7: K-major experiments for the narrow/square family (2 all ND, 3 all
+    # NZ, 4/5 square or LoRA only ND, 6/7 the same with NZ). 4 was measured at
+    # +2.4% decode step time at B=128 and every variant is a loss; see the
+    # comment block in ops/linear.py for the numbers.
     "VLLM_ASCEND_LINEAR_WEIGHT_LAYOUT": lambda: int(
         os.getenv("VLLM_ASCEND_LINEAR_WEIGHT_LAYOUT", "1")
+    ),
+    # Debug: count unquantized linear apply() calls once per second, to prove
+    # whether the RWKV7 block runs eagerly between piecewise graph pieces.
+    "VLLM_ASCEND_DEBUG_GEMM_APPLY": lambda: int(
+        os.getenv("VLLM_ASCEND_DEBUG_GEMM_APPLY", "0")
     ),
     # Force RWKV7 Triton dispatches to use the PyTorch reference
     # implementations. 0: use normal dispatch guards; 1: disable all RWKV7
