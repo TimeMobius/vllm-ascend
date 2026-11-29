@@ -43,11 +43,12 @@ def test_prefill_sizes_default_and_override(monkeypatch):
 
 @pytest.mark.parametrize(
     ("bucket", "max_reqs", "expected"),
-    [(1, 128, 1), (2, 128, 1), (64, 128, 32), (128, 128, 64), (256, 128, 128), (8192, 128, 128), (256, 8, 8)],
+    [(1, 128, 1), (2, 128, 1), (64, 128, 32), (128, 128, 64), (256, 128, 64), (8192, 128, 64), (256, 8, 8)],
 )
 def test_rows_for_bucket_keeps_two_tokens_per_dummy_request(bucket, max_reqs, expected):
     # A one-token dummy request is classified as a decode row, so the row count
-    # may never exceed half the bucket.
+    # may never exceed half the bucket, and it is capped to bound the replay's
+    # per-row state work.
     assert _policy().rows_for_bucket(bucket, max_reqs) == expected
 
 
@@ -136,9 +137,9 @@ def test_plan_keeps_the_eager_shape_without_a_captured_graph(monkeypatch):
     assert has_initial.tolist() == [False, False]
 
 
-def test_plan_declines_a_mixed_batch(monkeypatch):
+def test_plan_declines_a_mixed_batch_for_the_eager_block(monkeypatch):
     apply_plan, _ = _plan()
-    monkeypatch.setattr(_policy(), "active_rows", lambda: 4)
+    monkeypatch.setattr(_policy(), "active_rows", lambda: None)
     builder = _FakeBuilder(rows=8)
     metadata = _Metadata(real_rows=1, slots=[11], checkpoint=None)
     metadata.num_decodes = 1
@@ -146,7 +147,28 @@ def test_plan_declines_a_mixed_batch(monkeypatch):
 
     apply_plan(builder, metadata, common)
 
-    # The captured graph only holds the prefill branch, so a batch with decodes
-    # must keep the eager metadata untouched.
+    # The eager block handles the decode section itself and only routes the
+    # tail rows through this plan, so a mixed batch must keep it untouched.
     assert metadata.state_indices_tensor.tolist() == [11]
     assert not hasattr(metadata, "prefill_checkpoint")
+
+
+def test_plan_flattens_a_mixed_batch_for_the_captured_graph(monkeypatch):
+    apply_plan, padding_slot = _plan()
+    monkeypatch.setattr(_policy(), "active_rows", lambda: 4)
+    builder = _FakeBuilder(rows=8)
+    # Decodes first, then prefills: the order the runner hands to the model.
+    metadata = _Metadata(real_rows=1, slots=[7, 11], checkpoint=_Checkpoint(offsets=[0, 2], slots=[0, 21]))
+    metadata.num_decodes = 1
+    common = _Common(query_start_loc=[0, 1, 4, 4, 4], seq_lens=[9, 3])
+
+    apply_plan(builder, metadata, common)
+
+    # The captured graph treats every row as one sequence, so the decode row
+    # keeps its slot and prior state instead of being split out.
+    assert metadata.state_indices_tensor.tolist() == [7, 11, padding_slot, padding_slot]
+    _, offsets, _, all_slots, _, qsl, has_initial = metadata.prefill_checkpoint
+    assert offsets.tolist() == [0, 1, 2, 3, 4]
+    assert all_slots.tolist() == [padding_slot, 21, padding_slot, padding_slot, 7, 11, padding_slot, padding_slot]
+    assert qsl.tolist() == [0, 1, 4, 4, 4]
+    assert has_initial.tolist() == [True, False, False, False]

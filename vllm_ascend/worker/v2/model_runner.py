@@ -885,13 +885,7 @@ class NPUModelRunner(GPUModelRunner):
         # every row, so it can only serve a batch whose rows all carry at least
         # two tokens (one-token rows are the metadata's decode rows). Record it
         # here, before graph dispatch asks for it.
-        if batch_state is None:
-            rwkv7_prefill_graph.set_pure_prefill(False)
-        else:
-            scheduled = batch_state.num_scheduled_tokens
-            rwkv7_prefill_graph.set_pure_prefill(
-                bool(batch_state.has_prefill) and scheduled.size > 0 and bool((scheduled >= 2).all())
-            )
+        rwkv7_prefill_graph.set_pure_prefill(batch_state is not None and bool(batch_state.has_prefill))
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:

@@ -1175,10 +1175,16 @@ def _apply_stable_prefill_plan(
     did not reserve a boundary slot: that row then carries the final state,
     which this pass writes to the request's own output slot anyway.
     """
-    if metadata.num_decodes != 0 or metadata.num_prefills < 1:
-        return
-    real_rows = metadata.num_prefills
     graph_rows = rwkv7_prefill_graph.active_rows()
+    if graph_rows is None and metadata.num_decodes != 0:
+        # The eager block keeps its own mixed-batch layout, where the decode
+        # section is handled by the decode algorithm and only the tail rows go
+        # through this plan. A captured graph instead treats every row as a
+        # sequence, so only pad for it.
+        return
+    real_rows = metadata.num_decodes + metadata.num_prefills
+    if real_rows < 1:
+        return
     rows = graph_rows if graph_rows and graph_rows >= real_rows else real_rows
     if rows > builder._rwkv7_pf_state_indices.numel():
         return
