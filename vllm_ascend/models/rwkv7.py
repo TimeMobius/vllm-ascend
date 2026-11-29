@@ -5,6 +5,7 @@
 import os
 import re
 from collections.abc import Iterable
+from dataclasses import replace
 from itertools import islice
 from math import log2
 from typing import Final
@@ -56,6 +57,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.linear_attn import LinearAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_ascend import envs
 from vllm_ascend.device.device_config import is_310p
@@ -1424,6 +1426,42 @@ class RWKV7Block(nn.Module, MambaBase):
             (self.hidden_size,),
         )
 
+    def get_prefill_checkpoint_alignment(self) -> int | None:
+        """Alignment of the mid-prefill block-boundary state RWKV7 exports.
+
+        The recurrent scan and the shift-state gather both accept any token
+        position, so a checkpoint can sit on every mamba block boundary; the
+        scheduler only needs the granularity it may verify.
+        """
+        if self.cache_config is None or not self.cache_config.enable_prefix_caching:
+            return None
+        if self.cache_config.mamba_cache_mode != "align":
+            return None
+        return 1
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+        spec = super().get_kv_cache_spec(vllm_config)
+        if not isinstance(spec, MambaSpec):
+            return spec
+        if self.cache_config is None or not self.cache_config.enable_prefix_caching:
+            return spec
+        if self.cache_config.mamba_cache_mode != "align":
+            return spec
+        # Advertise one internal prefill checkpoint so the scheduler keeps a
+        # prompt longer than one mamba block in a single forward instead of
+        # splitting it at the last block boundary. `_forward_runtime` exports
+        # the boundary state from inside that forward. The offset must stay on
+        # a mamba block boundary because slot `p` holds the state after
+        # exactly `(p + 1) * block_size` tokens, so align the checkpoint to the
+        # block size rather than the (possibly finer) hash grid.
+        mamba_block_size = self.cache_config.mamba_block_size
+        assert mamba_block_size is not None
+        return replace(
+            spec,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=mamba_block_size,
+        )
+
     def _run_sequence(
         self,
         hidden_states: torch.Tensor,
@@ -2011,6 +2049,86 @@ class RWKV7Block(nn.Module, MambaBase):
                     torch.cat((block_ffn_shift_states, ffn_shift)),
                 )
                 return
+            # Align mode with an internal prefill checkpoint: the scheduler
+            # made this chunk end at the prompt's reusable block boundary and
+            # kept it in one forward, so this pass must write the boundary
+            # state itself (the split path used to get it from the earlier
+            # chunk). Reuse the cache-all exporter: the recurrent scan emits
+            # one state row per checkpoint, and the shift states are the
+            # activations of the boundary token.
+            checkpoint = getattr(attn_metadata, "checkpoint", None)
+            if checkpoint is not None:
+                prefill_query_start_loc = (
+                    attn_metadata.query_start_loc[
+                        prefill_req_offset : prefill_req_end + 1
+                    ]
+                    - prefill_token_offset
+                )
+                prefill_slot_ids = state_indices[
+                    prefill_req_offset:prefill_req_end
+                ].to(dtype=torch.long)
+                block_offsets = checkpoint.checkpoint_offsets[
+                    prefill_req_offset:prefill_req_end
+                ].to(torch.long)
+                block_slots = checkpoint.state_indices[
+                    prefill_req_offset:prefill_req_end
+                ].to(torch.long)
+                # A non-final chunk can advertise a boundary whose block the
+                # manager did not reserve (it stays null, id NULL_BLOCK_ID).
+                # Export only checkpoints that own a live state slot.
+                valid = (block_offsets > 0) & (block_slots != 0)
+                checkpoint_positions = block_offsets[valid] - 1
+                if checkpoint_positions.numel() > 0:
+                    checkpoint_counts = valid.to(torch.long)
+                    checkpoint_absolute_positions = (
+                        prefill_query_start_loc[:-1][valid] + checkpoint_positions
+                    )
+                    checkpoint_slot_ids = block_slots[valid]
+                    checkpoint_offsets = torch.zeros(
+                        checkpoint_counts.numel() + 1,
+                        dtype=torch.long,
+                        device=checkpoint_counts.device,
+                    )
+                    checkpoint_offsets[1:] = torch.cumsum(checkpoint_counts, dim=0)
+                    query_lens = (
+                        prefill_query_start_loc[1:] - prefill_query_start_loc[:-1]
+                    )
+                    has_initial_state = (
+                        attn_metadata.seq_lens[prefill_req_offset:prefill_req_end]
+                        > query_lens
+                    )
+                    states = self._get_prefill_kv_states(
+                        prefill_slot_ids, has_initial_state
+                    )
+                    (
+                        out,
+                        vf_out,
+                        attn_shift,
+                        recurrent,
+                        ffn_shift,
+                        checkpoint_attn_shift_states,
+                        checkpoint_recurrent_states,
+                        checkpoint_ffn_shift_states,
+                    ) = self._run_prefill_batch_cache_all(
+                        hidden_states[prefill_token_offset:num_actual_tokens],
+                        None
+                        if v_first is None
+                        else v_first[prefill_token_offset:num_actual_tokens],
+                        prefill_query_start_loc,
+                        checkpoint_positions,
+                        checkpoint_offsets,
+                        checkpoint_absolute_positions,
+                        *states,
+                    )
+                    output_slice[prefill_token_offset:num_actual_tokens] = out
+                    v_first_slice[prefill_token_offset:num_actual_tokens] = vf_out
+                    self._store_kv_states(
+                        torch.cat((checkpoint_slot_ids, prefill_slot_ids)),
+                        torch.cat((checkpoint_attn_shift_states, attn_shift)),
+                        torch.cat((checkpoint_recurrent_states, recurrent)),
+                        torch.cat((checkpoint_ffn_shift_states, ffn_shift)),
+                    )
+                    return
             prefill_slot_ids = state_indices[prefill_req_offset:prefill_req_end].to(
                 dtype=torch.long
             )

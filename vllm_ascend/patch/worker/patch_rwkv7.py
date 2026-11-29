@@ -1038,6 +1038,9 @@ def _patch_linear_attention_metadata():
     if getattr(builder, "_RWKV7_CACHE_ALL_PATCHED", False):
         return
 
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointBuilder,
+    )
     from vllm.utils.math_utils import cdiv
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -1047,6 +1050,30 @@ def _patch_linear_attention_metadata():
         self, kv_cache_spec, layer_names, vllm_config, device
     ):
         original_init(self, kv_cache_spec, layer_names, vllm_config, device)
+
+        # Align-mode prefill checkpoint: the scheduler keeps a long cold
+        # prompt in one forward and expects this pass to write the state of
+        # the block boundary it would otherwise have split on. The shared
+        # backend-neutral builder replays the scheduler's validity check and
+        # gathers the reserved state slot from the block table.
+        self._rwkv7_checkpoint_builder = None
+        if (
+            vllm_config.cache_config.mamba_cache_mode == "align"
+            and kv_cache_spec.num_prefill_checkpoint_blocks > 0
+        ):
+            cache_config = vllm_config.cache_config
+            # The engine copies its resolved hash granularity into CacheConfig
+            # on the worker, but metadata builders can be created before that
+            # happens. RWKV7 has a single (mamba) KV cache group, so its
+            # prefix hashes land on the scheduler block size; reconstruct the
+            # values instead of silently declining the checkpoint.
+            if cache_config.hash_block_size is None:
+                cache_config.hash_block_size = cache_config.block_size
+            if cache_config.cache_hit_alignment_tokens is None:
+                cache_config.cache_hit_alignment_tokens = cache_config.block_size
+            self._rwkv7_checkpoint_builder = MambaPrefillCheckpointBuilder(
+                vllm_config, kv_cache_spec
+            )
 
         compilation_config = vllm_config.compilation_config
         cudagraph_mode = compilation_config.cudagraph_mode
@@ -1115,6 +1142,23 @@ def _patch_linear_attention_metadata():
         )
 
         cache_mode = self.vllm_config.cache_config.mamba_cache_mode
+        metadata.checkpoint = None
+        if (
+            self._rwkv7_checkpoint_builder is not None
+            and metadata.num_prefills > 0
+        ):
+            checkpoint_meta = common_attn_metadata
+            block_table = checkpoint_meta.block_table_tensor
+            # Ascend keeps padded block-table rows; the shared builder indexes
+            # the table and seq_lens by the same request row.
+            if block_table.shape[0] != checkpoint_meta.seq_lens.shape[0]:
+                checkpoint_meta = checkpoint_meta.replace(
+                    block_table_tensor=block_table[: checkpoint_meta.seq_lens.shape[0]]
+                )
+            metadata.checkpoint = self._rwkv7_checkpoint_builder.build(
+                checkpoint_meta, list(range(checkpoint_meta.num_reqs))
+            )
+
         block_size = self.kv_cache_spec.block_size
 
         if cache_mode == "all":
