@@ -187,6 +187,20 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_ENABLE_MAMBA_FINE_GRAINED_PREFIX_CACHE": lambda: _strict_binary_env(
         "VLLM_ASCEND_ENABLE_MAMBA_FINE_GRAINED_PREFIX_CACHE"
     ),
+    # Capture a whole single-request prefill as one ACL graph. 1 (default):
+    # ``vllm::rwkv7_block_forward`` stops being a piecewise splitting op and a
+    # single-request prefill replays a graph captured from a prefill-shaped
+    # dummy; multi-request prefill keeps the eager block. 0: the historical
+    # behaviour, where the block is an eager piecewise boundary. See
+    # vllm_ascend/rwkv7_prefill_graph.py. Valid values: 0 or 1.
+    "VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH", "1")
+    ),
+    # Extra token buckets captured for the RWKV7 single-request prefill graph,
+    # comma separated. Unset: vllm_ascend/rwkv7_prefill_graph.DEFAULT_PREFILL_SIZES.
+    "VLLM_ASCEND_RWKV7_PREFILL_SIZES": lambda: os.getenv(
+        "VLLM_ASCEND_RWKV7_PREFILL_SIZES", ""
+    ),
 }
 
 # end-env-vars-definition

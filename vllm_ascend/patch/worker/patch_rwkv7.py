@@ -1151,6 +1151,79 @@ def _patch_prefill_entrypoints():
     RWKV7Attention._ASCEND_PREFILL_DTYPE_PATCHED = True
 
 
+def _apply_stable_prefill_plan(
+    builder,
+    metadata,
+    common_attn_metadata,
+) -> None:
+    """Point a single-request prefill at persistent metadata buffers.
+
+    A replayed prefill graph reads the addresses that were live at capture, so
+    the batch metadata has to live in fixed buffers whose contents are
+    refreshed every step. Shapes have to be fixed too: the checkpoint plan is
+    therefore padded to exactly one row per request (the shape the builder
+    advertises through ``num_prefill_checkpoint_blocks=1``), using the last
+    token of the chunk as a harmless stand-in when the scheduler did not
+    reserve a boundary slot - the row then carries the final state, which this
+    pass writes to the request's own output slot anyway.
+    """
+    state_indices = metadata.state_indices_tensor
+    if metadata.num_prefills != 1 or metadata.num_decodes != 0:
+        return
+    if state_indices.shape[0] != 1:
+        return
+
+    pf_slot = builder._rwkv7_pf_state_indices[:1]
+    pf_slot.copy_(state_indices[:1])
+
+    query_start_loc = common_attn_metadata.query_start_loc[:2]
+    seq_lens = common_attn_metadata.seq_lens[:1]
+    query_len = (query_start_loc[1:2] - query_start_loc[0:1]).to(torch.long)
+
+    checkpoint = metadata.checkpoint
+    if checkpoint is None:
+        offsets = query_len.new_zeros(1)
+        checkpoint_slots = offsets
+    else:
+        offsets = checkpoint.checkpoint_offsets[:1].to(torch.long)
+        checkpoint_slots = checkpoint.state_indices[:1].to(torch.long)
+    valid = (offsets > 0) & (checkpoint_slots != 0)
+    local_positions = torch.where(valid, offsets - 1, query_len - 1)
+    checkpoint_targets = torch.where(valid, checkpoint_slots, pf_slot.to(torch.long))
+
+    builder._rwkv7_pf_ckpt_positions[:1].copy_(local_positions)
+    builder._rwkv7_pf_ckpt_abs_positions[:1].copy_(
+        query_start_loc[0:1].to(torch.long) + local_positions
+    )
+    builder._rwkv7_pf_all_slot_ids[0:1].copy_(checkpoint_targets)
+    builder._rwkv7_pf_all_slot_ids[1:2].copy_(pf_slot)
+    builder._rwkv7_pf_slot_ids[:1].copy_(pf_slot)
+    builder._rwkv7_pf_has_initial_state[:1].copy_(
+        seq_lens > query_len.to(torch.int32)
+    )
+
+    from vllm_ascend import rwkv7_prefill_graph
+
+    rwkv7_prefill_graph.debug(
+        f"plan-{metadata.num_prefill_tokens}",
+        "rwkv7 prefill plan: num_prefill_tokens=%s",
+        metadata.num_prefill_tokens,
+    )
+    metadata.state_indices_tensor = pf_slot
+    # The row count is fixed by construction, so the recurrent kernel never has
+    # to read it back from the device (a host sync, illegal during capture).
+    metadata.prefill_checkpoint_rows = 1
+    metadata.prefill_checkpoint = (
+        builder._rwkv7_pf_ckpt_positions[:1],
+        builder._rwkv7_pf_ckpt_offsets[:2],
+        builder._rwkv7_pf_ckpt_abs_positions[:1],
+        builder._rwkv7_pf_all_slot_ids[:2],
+        builder._rwkv7_pf_slot_ids[:1],
+        query_start_loc,
+        builder._rwkv7_pf_has_initial_state[:1],
+    )
+
+
 def _patch_linear_attention_metadata():
     """Expose cache-all block indices with stable pointers for cudagraph capture."""
     try:
@@ -1251,6 +1324,43 @@ def _patch_linear_attention_metadata():
                 device=device,
             )
 
+        # Single-request prefill graph: the captured prefill body runs as
+        # recorded kernels, so every batch tensor it reads must keep its
+        # capture-time address and be refreshed in place. These buffers hold
+        # that metadata (see _apply_stable_prefill_plan).
+        self._rwkv7_prefill_graph = bool(
+            envs_ascend.VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH
+            and cudagraph_mode is not None
+            and cudagraph_mode.has_piecewise_cudagraphs()
+            and vllm_config.model_config is not None
+            and "RWKV7ForCausalLM" in (vllm_config.model_config.architectures or [])
+        )
+        if self._rwkv7_prefill_graph:
+            rows = decode_cudagraph_max_bs
+            self._rwkv7_pf_state_indices = torch.empty(
+                rows, dtype=torch.int32, device=device
+            )
+            self._rwkv7_pf_slot_ids = torch.empty(rows, dtype=torch.long, device=device)
+            self._rwkv7_pf_all_slot_ids = torch.empty(
+                (2 * rows,), dtype=torch.long, device=device
+            )
+            self._rwkv7_pf_ckpt_positions = torch.empty(
+                rows, dtype=torch.long, device=device
+            )
+            # One padded checkpoint row per request: RWKV7 advertises a single
+            # internal prefill checkpoint, and a fixed row count is what keeps
+            # the replay shapes identical to the capture shapes.
+            self._rwkv7_pf_ckpt_offsets = torch.zeros(
+                (rows + 1,), dtype=torch.long, device=device
+            )
+            self._rwkv7_pf_ckpt_offsets[1:] = 1
+            self._rwkv7_pf_ckpt_abs_positions = torch.empty(
+                rows, dtype=torch.long, device=device
+            )
+            self._rwkv7_pf_has_initial_state = torch.empty(
+                rows, dtype=torch.bool, device=device
+            )
+
     builder.__init__ = _init_with_stable_buffers
 
     original_build = builder.build
@@ -1332,6 +1442,9 @@ def _patch_linear_attention_metadata():
                     prefill_query_start_loc,
                     has_initial_state,
                 )
+
+        if self._rwkv7_prefill_graph:
+            _apply_stable_prefill_plan(self, metadata, common_attn_metadata)
 
         block_size = self.kv_cache_spec.block_size
 

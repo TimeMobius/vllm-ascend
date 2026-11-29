@@ -1364,6 +1364,28 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
         compilation_config.cudagraph_mode = cudagraph_mode
 
 
+def _rwkv7_prefill_graph_active(vllm_config: VllmConfig) -> bool:
+    """Whether RWKV7 may replay a single-request prefill from an ACL graph."""
+    if not envs.VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH:
+        return False
+    if not vllm_config.use_v2_model_runner:
+        return False
+    model_config = vllm_config.model_config
+    if model_config is None:
+        return False
+    if "RWKV7ForCausalLM" not in (model_config.architectures or []):
+        return False
+    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
+    return cudagraph_mode is not None and cudagraph_mode.has_piecewise_cudagraphs()
+
+
+def rwkv7_prefill_graph_sizes() -> tuple[int, ...]:
+    """Token buckets to add for the RWKV7 single-request prefill graph."""
+    from vllm_ascend import rwkv7_prefill_graph
+
+    return rwkv7_prefill_graph.prefill_sizes()
+
+
 def _setup_compile_backend(
     vllm_config: VllmConfig,
     compile_backend: str,
@@ -1462,13 +1484,30 @@ def _setup_compile_backend(
         # fluent nonsense for prompts up to the largest capture size. Keep the
         # block as an eager piecewise boundary instead; this applies at TP=1 as
         # well, where the branch is the only hazard.
+        #
+        # The single-request prefill graph lifts that restriction by capturing
+        # the block from a prefill-shaped dummy *and* replaying it only for a
+        # single-request prefill (see vllm_ascend/rwkv7_prefill_graph.py), so
+        # the frozen branch is the one the replay needs.
+        rwkv7_prefill_graph = _rwkv7_prefill_graph_active(vllm_config)
         if (
             vllm_config.use_v2_model_runner
             and vllm_config.model_config is not None
             and "RWKV7ForCausalLM" in (vllm_config.model_config.architectures or [])
+            and not rwkv7_prefill_graph
             and "vllm::rwkv7_block_forward" not in compilation_config.splitting_ops
         ):
             compilation_config.splitting_ops.append("vllm::rwkv7_block_forward")
+        if rwkv7_prefill_graph:
+            # Prefill prompts are far longer than the decode-shaped default
+            # graph sizes, so extend the bucket list: a single-request prefill
+            # replays the smallest bucket at or above its token count.
+            sizes = list(compilation_config.cudagraph_capture_sizes or [])
+            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            extra = sorted({size for size in rwkv7_prefill_graph_sizes() if size not in sizes and size <= max_tokens})
+            if extra:
+                compilation_config.cudagraph_capture_sizes = sorted(sizes + extra)
+                compilation_config.max_cudagraph_capture_size = max(compilation_config.cudagraph_capture_sizes)
         # RWKV7 decode is a long chain of small kernels that under-fill the AI
         # cores. Letting torch_npu's static-kernel and super-kernel passes fuse
         # them is worth ~3-4% of the decode step at B=16..128 (measured; outputs

@@ -18,6 +18,8 @@
 #
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import replace
+from itertools import groupby
 from typing import Any
 
 import torch
@@ -36,6 +38,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend import rwkv7_prefill_graph
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.acl_graph import (
     set_graph_params,
@@ -113,6 +116,128 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
+
+    @staticmethod
+    def _rwkv7_prefill_graph_enabled(vllm_config: VllmConfig) -> bool:
+        """Whether this model captures single-request prefill as a graph."""
+        if not rwkv7_prefill_graph.enabled():
+            return False
+        model_config = vllm_config.model_config
+        if model_config is None:
+            return False
+        if "RWKV7ForCausalLM" not in (model_config.architectures or []):
+            return False
+        cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
+        return cudagraph_mode is not None and cudagraph_mode.has_piecewise_cudagraphs()
+
+    def _init_candidates(self) -> None:
+        """Capture piecewise graphs from a single-request *prefill* dummy.
+
+        Upstream captures every piecewise graph from a decode-shaped dummy:
+        ``prepare_inputs_to_capture`` passes ``max_query_len=None``, so
+        ``InputBatch.make_dummy`` spreads one token over each request. Replaying
+        such a graph for a prefill would run the decode algorithm that was live
+        at capture, so the RWKV7 block (which is opaque and therefore frozen)
+        must be captured from the shape it is later replayed with. One request
+        holding the whole bucket does that; ``dispatch`` then only hands it a
+        genuine single-request prefill and everything else keeps the eager
+        block.
+        """
+        # Called from CudaGraphManager.__init__, before this subclass is set up.
+        self._rwkv7_prefill_graph = self._rwkv7_prefill_graph_enabled(self.vllm_config)
+        super()._init_candidates()
+        if not self._rwkv7_prefill_graph:
+            return
+        prefill_descs = self._capture_descs.get(CUDAGraphMode.PIECEWISE)
+        if not prefill_descs:
+            return
+        # Only the dedicated prefill buckets are worth capturing: a graph built
+        # from a single-request prefill dummy can serve nothing else, and each
+        # one costs a static-kernel compilation at startup.
+        buckets = set(rwkv7_prefill_graph.prefill_sizes())
+        prefill_descs = [desc for desc in prefill_descs if desc.num_tokens in buckets]
+        if not prefill_descs:
+            return
+        # ``max_query_len`` stays None: the runner dispatches a prefill batch
+        # with ``max_query_len=None`` on purpose (a varlen decode graph must not
+        # admit a short prefill), and ``_is_compatible`` rejects a descriptor
+        # that constrains it. The prefill-shaped capture dummy is set up in
+        # ``capture`` instead.
+        self._capture_descs[CUDAGraphMode.PIECEWISE] = [replace(desc, num_reqs=1) for desc in prefill_descs]
+        self._rebuild_candidates()
+
+    def _rebuild_candidates(self) -> None:
+        """Rebuild the priority-ordered candidate lists after a desc rewrite.
+
+        Mirrors the tail of ``CudaGraphManager._init_candidates``: for every
+        token count, the candidate list holds the captured graphs that can
+        serve it, smallest first.
+        """
+        candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
+        for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
+            mode_descs = tuple(reversed(self._capture_descs.get(mode, [])))
+            for num_active_loras in self.lora_capture_cases:
+                lora_descs = [desc for desc in mode_descs if desc.num_active_loras == num_active_loras]
+                current_range_start = 0
+                for num_tokens, group in groupby(lora_descs, lambda desc: desc.num_tokens):
+                    matching = list(group)
+                    for candidate_tokens in range(current_range_start, num_tokens + 1):
+                        candidates.setdefault((candidate_tokens, num_active_loras), []).extend(matching)
+                    current_range_start = num_tokens + 1
+        self._candidates = candidates
+
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int = 0,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        desc = super().dispatch(
+            num_reqs,
+            num_tokens,
+            uniform_token_count,
+            num_active_loras,
+            max_query_len,
+            num_ubatches,
+        )
+        if getattr(self, "_rwkv7_prefill_graph", False):
+            rwkv7_prefill_graph.debug(
+                f"dispatch-{desc.cg_mode.name}-{desc.num_tokens}",
+                "rwkv7 prefill dispatch: num_reqs=%s num_tokens=%s uniform=%s max_query_len=%s -> %s/%s",
+                num_reqs,
+                num_tokens,
+                uniform_token_count,
+                max_query_len,
+                desc.cg_mode.name,
+                desc.num_tokens,
+            )
+        if (
+            getattr(self, "_rwkv7_prefill_graph", False)
+            and desc.cg_mode == CUDAGraphMode.PIECEWISE
+            and (num_reqs != 1 or uniform_token_count is not None)
+        ):
+            # The captured piecewise graph holds the single-request prefill
+            # branch; a different batch shape would replay the wrong algorithm,
+            # so keep it on the eager block.
+            rwkv7_prefill_graph.debug(
+                "dispatch-downgrade",
+                "rwkv7 prefill dispatch: downgrading %s/%s to eager (num_reqs=%s uniform=%s)",
+                desc.cg_mode.name,
+                desc.num_tokens,
+                num_reqs,
+                uniform_token_count,
+            )
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=num_active_loras,
+                num_ubatches=num_ubatches,
+            )
+        return desc
 
     def init_breakable_cg_runner(self, model: nn.Module) -> None:
         if self.breakable_cg_runner is None:
@@ -221,6 +346,17 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
+        # A piecewise graph must be captured with the batch shape it replays:
+        # one request holding the whole bucket. ``prepare_inputs_to_capture``
+        # derives the dummy from ``desc.max_query_len``, which stays unset so
+        # that dispatch keeps accepting a prefill batch, so substitute the
+        # capture-only descriptors for the duration of the capture.
+        prefill_graph = getattr(self, "_rwkv7_prefill_graph", False)
+        original_descs = self._capture_descs.get(CUDAGraphMode.PIECEWISE)
+        if prefill_graph and original_descs:
+            self._capture_descs[CUDAGraphMode.PIECEWISE] = [
+                replace(desc, max_query_len=desc.num_tokens) for desc in original_descs
+            ]
         try:
             with communicator_switch():
                 return super().capture(
@@ -238,6 +374,8 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                     progress_bar_desc=progress_bar_desc,
                 )
         finally:
+            if prefill_graph and original_descs:
+                self._capture_descs[CUDAGraphMode.PIECEWISE] = original_descs
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
