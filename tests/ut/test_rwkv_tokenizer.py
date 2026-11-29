@@ -412,3 +412,104 @@ def test_rwkv_tokenizer_legacy_role_prefix_fallback(tmp_path: Path) -> None:
     assert "System: hi\n\n" in rendered
     assert "User: ab\n\n" in rendered
     assert rendered.endswith("Assistant:")
+
+
+# ---------------------------------------------------------------------------
+# Exactness of the encode memo
+# ---------------------------------------------------------------------------
+
+_ENCODE_CORPUS = [
+    "a",
+    "b",
+    "ab",
+    "aba",
+    "abb",
+    "ba",
+    "abab",
+    "aab",
+    "\n\n",
+    "a\n\nb",
+    "\n\n\n\n",
+    " ",
+    "<|im_start|>",
+    "a<|im_end|>b",
+    "<|im_start|>ab<|im_end|>",
+    "ababab",
+    "hello User: 1234!?",
+    "ab" * 12,
+    "中文 test",
+    "🙂 a",
+]
+
+
+def _write_cache_vocab(path: Path) -> None:
+    """Vocab wide enough that any ASCII/CJK test prompt is encodable."""
+    chars = sorted(set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,:;!?-_'()[]<>=+/\\\n"))
+    extras = ["ab", "abc", "hello", "User", "System", "\n\n", ": ", "  ", "中文"]
+    specials = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "🙂"]
+    lines = []
+    for token_id, token in enumerate([*chars, *extras, *specials], start=1):
+        lines.append(f"{token_id} {token!r} {len(token.encode('utf-8'))}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _make_cache_tokenizer(tmp_path: Path) -> RWKVTokenizer:
+    vocab = tmp_path / "rwkv_vocab_cache.txt"
+    _write_cache_vocab(vocab)
+    return RWKVTokenizer.from_pretrained(vocab)
+
+
+def _uncached_encode(tok: RWKVTokenizer, text: str) -> list[int]:
+    """Encode after dropping the memo, i.e. the pre-optimisation path."""
+    tok._encode_memo.clear()
+    return tok.encode(text)
+
+
+def test_rwkv_tokenizer_encode_memo_is_exact(tmp_path: Path) -> None:
+    tok = _make_cache_tokenizer(tmp_path)
+    texts = [
+        "<|im_start|>System: User: a<|im_end|>\n",
+        "<|im_start|>System: User: ab<|im_end|>\n",
+        "plain text without specials",
+        "",
+        "<|im_start|>",
+        "a" * 200,
+        "中文🙂",
+    ]
+    for text in texts:
+        expected = _uncached_encode(tok, text)
+        assert tok.encode(text) == expected
+    # Repeat every request: these are memo hits now, and must stay identical.
+    for text in texts:
+        assert tok.encode(text) == _uncached_encode(tok, text)
+
+
+def test_rwkv_tokenizer_encode_memo_matches_reference_for_chat_corpus(tmp_path: Path) -> None:
+    tok = _make_cache_tokenizer(tmp_path)
+    head = "<|im_start|>System: " + ("ab " * 40) + "<|im_end|>\n<|im_start|>User: "
+    texts = [head + body + "<|im_end|>\n<|im_start|>Assistant:" for body in _ENCODE_CORPUS]
+    # Distinct prompts (cold path) ...
+    for text in texts:
+        assert tok.encode(text) == _uncached_encode(tok, text)
+    # ... then the same prompts again, which are memo hits.
+    for text in texts:
+        assert tok.encode(text) == _uncached_encode(tok, text)
+
+
+def test_rwkv_tokenizer_encode_memo_respects_truncation(tmp_path: Path) -> None:
+    tok = _make_cache_tokenizer(tmp_path)
+    text = "<|im_start|>User: ababab"
+    expected = _uncached_encode(tok, text)
+    assert tok.encode(text) == expected
+    assert tok.encode(text, truncation=True, max_length=2) == expected[-2:]
+    # The memo must still hand back the full sequence for later calls.
+    assert tok.encode(text) == expected
+
+
+def test_rwkv_tokenizer_encode_memo_returns_independent_lists(tmp_path: Path) -> None:
+    tok = _make_cache_tokenizer(tmp_path)
+    text = "ab ab"
+    expected = tok.encode(text)
+    mutated = tok.encode(text)
+    mutated.append(999)
+    assert tok.encode(text) == expected
