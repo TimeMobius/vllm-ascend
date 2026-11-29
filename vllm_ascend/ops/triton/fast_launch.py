@@ -13,9 +13,11 @@ and the RWKV7 prefill step is host-dispatch-bound, so the wrapper pays it for
 (specialization, launch options) pair and then calls the same low-level runner
 ``JITFunction.run`` would call, with the positional argument tuple the wrapper
 already has.  It never guesses: a specialization change (dtype, pointer
-alignment, an integer that became ``1``), a different current stream (ACL graph
-capture), an active Triton hook, a Triton build without the runner attribute,
-or an exception from the runner all fall back to the normal dispatch path.
+alignment, an integer that became ``1``), an active Triton hook, an in-progress
+ACL graph capture, a Triton build without the runner attribute, or an exception
+from the runner all fall back to the normal dispatch path.  Plans are kept per
+current stream, so a kernel first bound while a capture or side stream was
+current still gets the fast path once the default stream is back.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ _ENABLED = HAS_TRITON and bool(envs.VLLM_ASCEND_RWKV7_FAST_LAUNCH)
 _DISABLED = False
 
 _PLANS: dict = {}
+_CAPTURING = None
 _SPEC_FNS: dict = {}
 
 # Argument-specialization kinds mirrored from Triton's ``specialize_impl``:
@@ -139,6 +142,27 @@ def _spec_fn(kernel):
     return spec
 
 
+def _capture_in_progress() -> bool:
+    """Whether an ACL graph capture is running on the current stream.
+
+    Capturing goes through the generic dispatch: the direct runner is the same
+    call ``JITFunction.run`` makes, but capture is a one-off per shape bucket and
+    not worth special-casing beyond this cheap check.
+    """
+    global _CAPTURING
+    if _CAPTURING is None:
+        _CAPTURING = getattr(torch.npu, "is_current_stream_capturing", None)
+        if _CAPTURING is None:
+            _CAPTURING = False
+    if _CAPTURING is False:
+        return False
+    try:
+        return bool(_CAPTURING())
+    except Exception:  # pragma: no cover - torch_npu without the API
+        _CAPTURING = False
+        return False
+
+
 def _hooks_active() -> bool:
     enter = _knobs.runtime.launch_enter_hook
     if enter is not None and getattr(enter, "calls", True):
@@ -166,7 +190,7 @@ def _normalize_grid(grid):
     return (grid[0], grid[1], grid[2])
 
 
-def _bind(ck):
+def _bind(ck, stream=None):
     """Resolve the compiled kernel's low-level runner, or ``None``."""
     if hasattr(ck, "result"):
         ck = ck.result()
@@ -184,7 +208,8 @@ def _bind(ck):
     if not callable(run) or function is None or metadata is None:
         return None
     device = _driver.active.get_current_device()
-    stream = _driver.active.get_current_stream(device)
+    if stream is None:
+        stream = _driver.active.get_current_stream(device)
     return _Plan(ck, run, function, metadata, stream, device)
 
 
@@ -203,23 +228,25 @@ def fast_launch(kernel, grid, *args, num_warps=None, num_stages=None):
         return _plain(kernel, grid, args, num_warps, num_stages)
 
     try:
-        plan_key = (_jit_of(kernel), _spec_fn(kernel)(*args), num_warps, num_stages)
+        jit_fn = _jit_of(kernel)
+        spec_key = _spec_fn(kernel)(*args)
+        if _hooks_active() or _capture_in_progress():
+            # A profiler hook or an ACL graph capture is active: go through the
+            # generic dispatch so the hook metadata / capture bookkeeping is
+            # built exactly as Triton expects.
+            return _plain(kernel, grid, args, num_warps, num_stages)
+        device = _driver.active.get_current_device()
+        stream = _driver.active.get_current_stream(device)
+        plan_key = (jit_fn, spec_key, num_warps, num_stages, stream)
         plan = _PLANS.get(plan_key)
         if plan is None:
             ck = _plain(kernel, grid, args, num_warps, num_stages)
-            plan = _bind(ck)
+            plan = _bind(ck, stream)
             if plan is None:
                 _disable("compiled kernel exposes no low-level runner")
                 return ck
             _PLANS[plan_key] = plan
             return ck
-        if _hooks_active():
-            return _plain(kernel, grid, args, num_warps, num_stages)
-        stream = _driver.active.get_current_stream(plan.device)
-        if stream != plan.stream:
-            # ACL graph capture or a side stream: let JITFunction.run build the
-            # launch metadata and pick the capture stream itself.
-            return _plain(kernel, grid, args, num_warps, num_stages)
         grid_0, grid_1, grid_2 = _normalize_grid(grid)
         plan.run(
             grid_0,
