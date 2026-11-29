@@ -44,9 +44,13 @@ def can_use_token_shift_varlen(
         return False
     if not hidden_states.is_contiguous() or not cached_state.is_contiguous():
         return False
-    if cached_state.shape != hidden_states.shape:
+    # The cache holds one row per request, not per token: a prefill batch has
+    # many more tokens than requests.
+    if cached_state.dim() != 2 or cached_state.shape[1] != hidden_states.shape[1]:
         return False
     if query_start_loc.dim() != 1 or query_start_loc.numel() < 2:
+        return False
+    if cached_state.shape[0] != query_start_loc.numel() - 1:
         return False
     if query_start_loc.device != hidden_states.device:
         return False
@@ -88,6 +92,10 @@ def _token_shift_varlen_kernel(
     )
     base = tl.where(first_req >= 0, cache_row, prev)
     base = tl.where(has_prev | (first_req >= 0), base, 0.0)
+    # The reference rounds the cached row to the activation dtype before
+    # subtracting (``cached_state.to(hidden.dtype) - hidden[0]``); doing the
+    # subtraction in fp32 and rounding once afterwards differs by an ulp.
+    base = base.to(cur.dtype)
     tl.store(delta_ptr + t.to(tl.int64) * D + d_offsets, base - cur, mask=d_mask)
 
     last_req = tl.load(req_last_ptr + t)
