@@ -1989,8 +1989,8 @@ class RWKV7Block(nn.Module, MambaBase):
                 self.kv_cache[0],
                 self.kv_cache[2],
                 decode_output_slot_ids,
-                attn_shift.to(self.kv_cache[0].dtype),
-                ffn_shift.to(self.kv_cache[2].dtype),
+                attn_shift,
+                ffn_shift,
             )
             if not can_use_cache_recurrent:
                 scatter_ssm_states_(

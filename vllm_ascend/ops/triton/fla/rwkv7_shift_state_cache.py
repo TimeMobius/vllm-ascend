@@ -35,6 +35,19 @@ _BLOCK_B_SHIFT_STATE: int = 4
 _BLOCK_D_SHIFT_STATE: int = 512
 
 
+def _source_dtype_ok(source: torch.dtype, cache: torch.dtype) -> bool:
+    """A bf16/fp16 source may be widened to an fp32 cache in-register.
+
+    The caller used to materialise the widened tensor with ``.to(cache.dtype)``
+    before this call, which cost one kernel launch of ``[B, hidden]`` per
+    layer.  Widening bf16/fp16 to fp32 is exact, so the fused kernel can do it
+    on load and the two launches disappear.
+    """
+    if source == cache:
+        return True
+    return cache == torch.float32 and source in (torch.bfloat16, torch.float16)
+
+
 def _can_use_triton(
     attn_cache: torch.Tensor,
     ffn_cache: torch.Tensor,
@@ -57,8 +70,8 @@ def _can_use_triton(
     ):
         return False
     if (
-        attn_shift.dtype != attn_cache.dtype
-        or ffn_shift.dtype != ffn_cache.dtype
+        not _source_dtype_ok(attn_shift.dtype, attn_cache.dtype)
+        or not _source_dtype_ok(ffn_shift.dtype, ffn_cache.dtype)
         or attn_shift.device != attn_cache.device
         or ffn_shift.device != ffn_cache.device
         or not attn_shift.is_contiguous()
