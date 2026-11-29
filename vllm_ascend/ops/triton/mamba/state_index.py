@@ -194,7 +194,9 @@ def gather_ssm_states(
 
     row_size = math.prod(state.shape[1:])
     grid = (triton.cdiv(row_size, STATE_IO_BLOCK_SIZE), indices.numel())
-    _gather_ssm_states_kernel[grid](
+    fast_launch(
+        _gather_ssm_states_kernel,
+        grid,
         state,
         indices,
         has_initial_state,
@@ -202,8 +204,8 @@ def gather_ssm_states(
         state.stride(0),
         indices.stride(0),
         has_initial_state.stride(0),
-        row_size=row_size,
-        BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
+        row_size,
+        STATE_IO_BLOCK_SIZE,
         num_warps=8,
     )
     return output
@@ -229,15 +231,17 @@ def scatter_ssm_states_(
 
     row_size = math.prod(state.shape[1:])
     grid = (triton.cdiv(row_size, STATE_IO_BLOCK_SIZE), indices.numel())
-    _scatter_ssm_states_kernel[grid](
+    fast_launch(
+        _scatter_ssm_states_kernel,
+        grid,
         state,
         indices,
         source,
         state.stride(0),
         indices.stride(0),
         source.stride(0),
-        row_size=row_size,
-        BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
+        row_size,
+        STATE_IO_BLOCK_SIZE,
         num_warps=8,
     )
 
