@@ -59,6 +59,11 @@ from vllm.v1.attention.backends.linear_attn import LinearAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
+try:  # triton-ascend is optional; the reference path stays available without it
+    from vllm_ascend.ops.triton.fla.rwkv7_norm import rwkv7_norm as _rwkv7_norm
+except ImportError:  # pragma: no cover - non-triton environments
+    _rwkv7_norm = None
+
 from vllm_ascend import envs
 from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.ops.triton.fla import fused_recurrent_rwkv7
@@ -1667,7 +1672,18 @@ class RWKV7Block(nn.Module, MambaBase):
         residual = hidden_states
         if self.pre_norm is not None:
             residual = self.pre_norm(residual)
-        attn_input = self.attn_norm(residual)
+        if _rwkv7_norm is None:
+            attn_input = self.attn_norm(residual)
+        else:
+            # One launch replaces the input cast, the norm, its two side
+            # outputs and (below) the residual add.
+            attn_input, _ = _rwkv7_norm(
+                residual,
+                None,
+                self.attn_norm.weight,
+                self.attn_norm.bias,
+                self.attn_norm.eps,
+            )
         attn_out, attn_shift_state, v_first_out = self.attn.forward_decode_batch_with_cache(
             attn_input,
             recurrent_cache,
@@ -1675,8 +1691,17 @@ class RWKV7Block(nn.Module, MambaBase):
             attn_shift_state,
             v_first,
         )
-        hidden_states = residual + attn_out
-        ffn_input = self.ffn_norm(hidden_states)
+        if _rwkv7_norm is None:
+            hidden_states = residual + attn_out
+            ffn_input = self.ffn_norm(hidden_states)
+        else:
+            ffn_input, hidden_states = _rwkv7_norm(
+                residual,
+                attn_out,
+                self.ffn_norm.weight,
+                self.ffn_norm.bias,
+                self.ffn_norm.eps,
+            )
         ffn_out, ffn_shift_state = self.ffn.forward_decode_batch(
             ffn_input, ffn_shift_state
         )
