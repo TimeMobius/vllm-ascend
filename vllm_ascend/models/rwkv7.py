@@ -187,6 +187,12 @@ def select_epilogue_rows(num_tokens: int, num_heads: int) -> int:
 
 
 def sqrelu(x: torch.Tensor) -> torch.Tensor:
+    # ``relu(x) ** 2`` is two elementwise launches upstream; the fused
+    # triton-ascend kernel emits one and keeps the reference rounding.
+    if x.device.type == "npu" and x.dtype in (torch.bfloat16, torch.float16):
+        from vllm_ascend.ops.triton.fla.rwkv7_postproj import rwkv7_sqrelu
+
+        return rwkv7_sqrelu(x)
     return torch.relu(x).square()
 
 

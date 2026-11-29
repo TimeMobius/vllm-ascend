@@ -70,6 +70,8 @@ def _get_ascend_ops():
             )
             from vllm_ascend.ops.triton.fla import rwkv7_mix6
             from vllm_ascend.ops.triton.fla import rwkv7_kk_pre
+            from vllm_ascend.ops.triton.fla import rwkv7_cast4
+            from vllm_ascend.ops.triton.fla import rwkv7_gates
 
             # Use staticmethod to prevent functions from becoming bound methods
             # when accessed via instance. Without this, Python's descriptor
@@ -86,6 +88,8 @@ def _get_ascend_ops():
                     ),
                     "rwkv7_mix6": staticmethod(rwkv7_mix6),
                     "rwkv7_kk_pre": staticmethod(rwkv7_kk_pre),
+                    "rwkv7_cast4": staticmethod(rwkv7_cast4),
+                    "rwkv7_gates": staticmethod(rwkv7_gates),
                     "HAS_TRITON": True,
                 },
             )()
@@ -99,6 +103,8 @@ def _get_ascend_ops():
                     "rwkv7_lnx_rkvres_xg_reference": None,
                     "rwkv7_mix6": None,
                     "rwkv7_kk_pre": None,
+                    "rwkv7_cast4": None,
+                    "rwkv7_gates": None,
                     "HAS_TRITON": False,
                 },
             )()
@@ -316,6 +322,67 @@ def _can_use_kk_pre_kernel(
     # ~0.02 us, while the fused kernel replaces several elementwise launches --
     # so the fused path wins at every batch size.
     return True
+
+
+def _can_use_postproj_kernel(
+    r: torch.Tensor,
+    k: torch.Tensor,
+    w_pre: torch.Tensor,
+    a_pre: torch.Tensor,
+    v_pre: torch.Tensor | None,
+    v: torch.Tensor | None,
+    v_first: torch.Tensor | None,
+) -> bool:
+    """Check if the fused decode gate kernel can be used safely."""
+    if (
+        envs_ascend.VLLM_ASCEND_RWKV7_DISABLE_TRITON
+        or not _is_npu_available()
+    ):
+        return False
+    ops = _get_ascend_ops()
+    if not ops.HAS_TRITON or ops.rwkv7_gates is None:
+        return False
+    tensors = [r, k, w_pre, a_pre]
+    if v_pre is not None:
+        tensors.extend([v_pre, v, v_first])
+    if any(t is None for t in tensors):
+        return False
+    if any(t.device.type != "npu" or not t.is_contiguous() for t in tensors):
+        return False
+    if any(t.dtype not in (torch.bfloat16, torch.float16) for t in tensors):
+        return False
+    numel = r.numel()
+    if numel == 0:
+        return False
+    if k.numel() != numel or w_pre.numel() != numel or a_pre.numel() != numel:
+        return False
+    if v_pre is None:
+        return True
+    return all(t.numel() == numel for t in (v_pre, v, v_first))
+
+
+def _can_use_cast4_kernel(
+    r: torch.Tensor,
+    w: torch.Tensor,
+    a: torch.Tensor,
+    v: torch.Tensor,
+) -> bool:
+    """Check if the fused four-way fp32 upcast kernel can be used safely."""
+    if envs_ascend.VLLM_ASCEND_RWKV7_DISABLE_TRITON or not _is_npu_available():
+        return False
+    ops = _get_ascend_ops()
+    if not ops.HAS_TRITON or ops.rwkv7_cast4 is None:
+        return False
+    tensors = [r, w, a, v]
+    if any(
+        t.device.type != "npu"
+        or not t.is_contiguous()
+        or t.dtype not in (torch.bfloat16, torch.float16)
+        for t in tensors
+    ):
+        return False
+    numel = r.numel()
+    return numel > 0 and all(t.numel() == numel for t in tensors)
 
 
 def _can_use_alt_recurrent(
@@ -813,7 +880,7 @@ def _patch_recurrent_inputs():
             r = _direct_linear(self.r_proj, xr)
         else:
             r, _ = self.r_proj(xr)
-        w = LOG_DECAY_SCALE * self.w_lora(xw).sigmoid()
+        w_pre = self.w_lora(xw)
         if _can_use_direct_linear(self.k_proj, xk):
             k = _direct_linear(self.k_proj, xk)
         else:
@@ -825,14 +892,46 @@ def _patch_recurrent_inputs():
 
         if self.layer_idx == 0:
             v_first_out = v
+            v_pre = None
+            gates_v = None
+            gates_v_first = None
         else:
             if v_first is None:
                 raise ValueError("RWKV7 layers after layer 0 require `v_first`.")
-            v = torch.lerp(v, v_first, self.v_lora(xv).sigmoid())
+            v_pre = self.v_lora(xv)
             v_first_out = v_first
+            gates_v = v
+            gates_v_first = v_first
 
-        a = self.a_lora(xa).sigmoid()
+        a_pre = self.a_lora(xa)
         g = self.g_lora(xg)
+
+        # Fold sigmoid(w_pre)*scale, sigmoid(a_pre) and the v lerp into one
+        # launch. The unfused form is five elementwise launches per layer and
+        # each of them is dispatch-bound at decode batch sizes.
+        gates_used = False
+        if _can_use_postproj_kernel(
+            r, k, w_pre, a_pre, v_pre, gates_v, gates_v_first
+        ):
+            try:
+                w, a, v_gate = ops.rwkv7_gates(
+                    w_pre,
+                    a_pre,
+                    v_pre,
+                    gates_v,
+                    gates_v_first,
+                    LOG_DECAY_SCALE,
+                )
+                if v_gate is not None:
+                    v = v_gate
+                gates_used = True
+            except Exception:
+                gates_used = False
+        if not gates_used:
+            w = LOG_DECAY_SCALE * w_pre.sigmoid()
+            a = a_pre.sigmoid()
+            if v_pre is not None:
+                v = torch.lerp(v, v_first, v_pre.sigmoid())
 
         # Prefill kernels upcast bf16 in-register, so the fp32 casts upstream
         # performs before dispatching are redundant there; decode kernels demand
@@ -850,11 +949,28 @@ def _patch_recurrent_inputs():
             a = a.view(-1, self.local_num_heads, self.head_dim)
             v = v.view(-1, self.local_num_heads, self.head_v_dim).to(torch.float32)
         else:
-            r = r.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-            w = w.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-            k = k.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-            a = a.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-            v = v.view(-1, self.local_num_heads, self.head_v_dim).to(torch.float32)
+            # One launch upcasts the four activations the recurrent/epilogue
+            # kernels read; the separate ``.to(torch.float32)`` calls cost a
+            # dispatch each. `k` is deliberately left in the hidden dtype:
+            # ``rwkv7_kk_pre`` upcasts it in-register and emits fp32
+            # k_adj/kk, so an fp32 copy of the raw k is dead.
+            cast4_used = False
+            if _can_use_cast4_kernel(r, w, a, v):
+                try:
+                    r, w, a, v = ops.rwkv7_cast4(r, w, a, v)
+                    cast4_used = True
+                except Exception:
+                    cast4_used = False
+            if not cast4_used:
+                r = r.to(torch.float32)
+                w = w.to(torch.float32)
+                a = a.to(torch.float32)
+                v = v.to(torch.float32)
+            r = r.view(-1, self.local_num_heads, self.head_dim)
+            w = w.view(-1, self.local_num_heads, self.head_dim)
+            k = k.view(-1, self.local_num_heads, self.head_dim)
+            a = a.view(-1, self.local_num_heads, self.head_dim)
+            v = v.view(-1, self.local_num_heads, self.head_v_dim)
 
         # Lazy-cache float32 versions of constant params to avoid repeated
         # slice/cast/view work in the hot path.  `k_k`/`k_a` are cached in the
@@ -961,6 +1077,14 @@ def _patch_lora_forward():
             else:
                 bias = None if getattr(second, "skip_bias_add", False) else second.bias
                 extra = second.bias if getattr(second, "skip_bias_add", False) else None
+                # The checkpoint keeps these biases in fp32 while the
+                # activations are bf16, so every ``F.linear`` call inserted a
+                # one-off bias cast kernel.  Rounding once here is identical
+                # (the cast is exact/RNE) and drops that launch from the step.
+                if bias is not None and bias.dtype != x.dtype:
+                    bias = bias.to(x.dtype)
+                if extra is not None and extra.dtype != x.dtype:
+                    extra = extra.to(x.dtype)
                 state = (first.weight, act, second.weight, bias, extra)
             self._ascend_lora_state = state
         if state is False:

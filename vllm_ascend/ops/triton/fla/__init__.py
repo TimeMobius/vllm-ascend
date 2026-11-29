@@ -19,6 +19,14 @@ from vllm_ascend.ops.triton.fla.rwkv7_mix6 import (
     rwkv7_mix6,
     rwkv7_mix6_reference,
 )
+from vllm_ascend.ops.triton.fla.rwkv7_postproj import (
+    rwkv7_cast4,
+    rwkv7_cast4_reference,
+    rwkv7_gates,
+    rwkv7_gates_reference,
+    rwkv7_sqrelu,
+    rwkv7_sqrelu_reference,
+)
 from vllm_ascend.ops.triton.fla.fused_recurrent_rwkv7 import (
     fused_recurrent_rwkv7,
 )
