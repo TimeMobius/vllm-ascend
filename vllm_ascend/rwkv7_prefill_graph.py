@@ -32,9 +32,11 @@ from __future__ import annotations
 import os
 from typing import Final
 
+from vllm_ascend import envs
+
 _ENV_FLAG: Final = "VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH"
 _ENV_SIZES: Final = "VLLM_ASCEND_RWKV7_PREFILL_SIZES"
-_ENV_DEBUG: Final = "VLLM_ASCEND_RWKV7_PREFILL_DEBUG"
+_ENV_DEBUG: Final = "VLLM_ASCEND_RWKV7_PREFILL_DEBUG"  # registered in envs.py
 
 #: Token buckets captured for single-request prefill.  These are the *only*
 #: piecewise graphs captured once the block is inside the graph, because a
@@ -115,7 +117,7 @@ def debug(key: str, message: str, *args: object) -> None:
 #: engine's concurrency. Default it high enough that `rows_for_bucket`, which
 #: also takes `min(..., max_num_reqs)`, always covers the configured
 #: `max_num_seqs`; lower it only to shrink capture time on a small box.
-MAX_GRAPH_ROWS: Final[int] = int(os.getenv("VLLM_ASCEND_RWKV7_PREFILL_MAX_ROWS", "256"))
+MAX_GRAPH_ROWS: Final[int] = envs.VLLM_ASCEND_RWKV7_PREFILL_MAX_ROWS
 
 
 def rows_for_bucket(bucket: int, max_num_reqs: int) -> int:

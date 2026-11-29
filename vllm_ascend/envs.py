@@ -201,6 +201,21 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_RWKV7_PREFILL_SIZES": lambda: os.getenv(
         "VLLM_ASCEND_RWKV7_PREFILL_SIZES", ""
     ),
+    # Ceiling on the request-row width of a captured prefill graph. A batch
+    # wider than this has no graph and falls back to the eager block for the
+    # whole step, decode rows included, so it should stay at or above
+    # ``max_num_seqs``; the effective width is also bounded by that value. Valid
+    # range: 1 or more, defaults to 256. See
+    # vllm_ascend/rwkv7_prefill_graph.py.
+    "VLLM_ASCEND_RWKV7_PREFILL_MAX_ROWS": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_PREFILL_MAX_ROWS", "256")
+    ),
+    # Log one line per engine step (request/token counts and wall time) for the
+    # first 400 steps, to triage whether a step replayed a graph or fell back.
+    # 0 (default): silent. Valid values: 0 or 1.
+    "VLLM_ASCEND_RWKV7_PREFILL_DEBUG": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_PREFILL_DEBUG", "0")
+    ),
 }
 
 # end-env-vars-definition
