@@ -1159,6 +1159,56 @@ def _patch_linear_attention_metadata():
                 checkpoint_meta, list(range(checkpoint_meta.num_reqs))
             )
 
+        # Derive the packed prefill-checkpoint plan once per step. Every RWKV7
+        # layer exports the same boundary rows, so recomputing the masks,
+        # cumsum and slot gathers per layer would add ~20 host-bound launches
+        # per layer to the single forward this checkpoint exists to save.
+        metadata.prefill_checkpoint = None
+        if metadata.checkpoint is not None:
+            req_start = metadata.num_decodes
+            req_end = req_start + metadata.num_prefills
+            offsets = metadata.checkpoint.checkpoint_offsets[
+                req_start:req_end
+            ].to(torch.long)
+            slots = metadata.checkpoint.state_indices[req_start:req_end].to(
+                torch.long
+            )
+            valid = (offsets > 0) & (slots != 0)
+            local_positions = offsets[valid] - 1
+            if local_positions.numel() > 0:
+                prefill_query_start_loc = (
+                    common_attn_metadata.query_start_loc[req_start : req_end + 1]
+                    - metadata.num_decode_tokens
+                )
+                prefill_slot_ids = metadata.state_indices_tensor[
+                    req_start:req_end
+                ].to(torch.long)
+                counts = valid.to(torch.long)
+                packed_offsets = torch.zeros(
+                    counts.numel() + 1,
+                    dtype=torch.long,
+                    device=counts.device,
+                )
+                packed_offsets[1:] = torch.cumsum(counts, dim=0)
+                absolute_positions = (
+                    prefill_query_start_loc[:-1][valid] + local_positions
+                )
+                query_lens = (
+                    prefill_query_start_loc[1:] - prefill_query_start_loc[:-1]
+                )
+                has_initial_state = (
+                    common_attn_metadata.seq_lens[req_start:req_end] > query_lens
+                )
+                metadata.prefill_checkpoint = (
+                    local_positions,
+                    packed_offsets,
+                    absolute_positions,
+                    torch.cat((slots[valid], prefill_slot_ids)),
+                    prefill_slot_ids,
+                    prefill_query_start_loc,
+                    has_initial_state,
+                )
+
         block_size = self.kv_cache_spec.block_size
 
         if cache_mode == "all":
