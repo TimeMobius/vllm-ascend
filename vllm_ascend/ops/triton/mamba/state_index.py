@@ -61,7 +61,12 @@ def _scatter_ssm_states_kernel(
     offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < row_size
 
-    state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+    idx_raw = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+    # A negative index marks a padding row (a request slot the graph reserved
+    # but no request occupies). Clamp the address before masking: a masked DMA
+    # to a negative address faults the vector core on this stack.
+    write_row = idx_raw >= 0
+    state_idx = tl.where(write_row, idx_raw, 0)
     values = tl.load(
         source_ptr + batch_idx * stride_source_batch + offsets,
         mask=mask,
@@ -69,7 +74,7 @@ def _scatter_ssm_states_kernel(
     tl.store(
         state_ptr + state_idx * stride_state_batch + offsets,
         values,
-        mask=mask,
+        mask=mask & write_row,
     )
 
 
@@ -300,11 +305,14 @@ def _scatter_ssm_states_pair_kernel(
     offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < row_size
 
-    state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+    idx_raw = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+    write_row = idx_raw >= 0
+    state_idx = tl.where(write_row, idx_raw, 0)
     src = batch_idx * stride_source_batch + offsets
     dst = state_idx * stride_state_batch + offsets
-    tl.store(state_a_ptr + dst, tl.load(src_a_ptr + src, mask=mask), mask=mask)
-    tl.store(state_b_ptr + dst, tl.load(src_b_ptr + src, mask=mask), mask=mask)
+    write_mask = mask & write_row
+    tl.store(state_a_ptr + dst, tl.load(src_a_ptr + src, mask=mask), mask=write_mask)
+    tl.store(state_b_ptr + dst, tl.load(src_b_ptr + src, mask=mask), mask=write_mask)
 
 
 def gather_ssm_states_pair(
