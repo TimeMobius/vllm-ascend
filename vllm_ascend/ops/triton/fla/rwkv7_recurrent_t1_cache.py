@@ -17,6 +17,21 @@ def _is_capturing() -> bool:
         return False
 
 
+def rwkv7_recurrent_cache_rows_dense(recurrent_cache: torch.Tensor) -> bool:
+    """Whether a ``[S, H, D, V]`` cache has dense slot blocks for the fused kernel.
+
+    The kernel walks ``slot * stride0 + head * D * V + d * V + v``, so each
+    slot block must be dense while the slot step itself may be larger than
+    ``H * D * V`` (the per-layer strided view of one shared Mamba tensor).
+    """
+    if recurrent_cache.ndim != 4:
+        return False
+    _, H, D, V = recurrent_cache.shape
+    return (
+        recurrent_cache.stride()[1:] == (D * V, V, 1) and D * V > 0
+    )
+
+
 def rwkv7_recurrent_t1_cache(
     recurrent_cache: torch.Tensor,
     slot_ids: torch.Tensor,

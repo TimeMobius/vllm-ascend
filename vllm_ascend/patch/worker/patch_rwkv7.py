@@ -36,7 +36,7 @@ The patch is idempotent and safe:
 from __future__ import annotations
 
 import importlib
-from typing import Optional
+import os
 
 import torch
 import torch.nn.functional as F
@@ -44,9 +44,9 @@ import torch.nn.functional as F
 from vllm_ascend import envs as envs_ascend
 from vllm_ascend import rwkv7_prefill_graph
 from vllm_ascend.profiler.rwkv7_counters import (
+    DispatchKind,
     dispatch_fallback,
     dispatch_hit,
-    DispatchKind,
 )
 
 #: Slot id a captured graph's padding request rows carry: negative marks a row
@@ -58,7 +58,7 @@ PADDING_SLOT_ID = -1
 _RWKV7_CONFIG = envs_ascend.resolve_rwkv7_config()
 
 # Lazy import to avoid hard dependency on Triton when not available
-_ascend_ops: Optional[object] = None
+_ascend_ops: object | None = None
 
 
 def _get_ascend_ops():
@@ -68,15 +68,13 @@ def _get_ascend_ops():
         try:
             from vllm_ascend.ops.triton.fla import (
                 fused_recurrent_rwkv7,
+                rwkv7_cast4,
+                rwkv7_gates,
+                rwkv7_kk_pre,
                 rwkv7_lnx_rkvres_xg,
-            )
-            from vllm_ascend.ops.triton.fla import (
                 rwkv7_lnx_rkvres_xg_reference,
+                rwkv7_mix6,
             )
-            from vllm_ascend.ops.triton.fla import rwkv7_mix6
-            from vllm_ascend.ops.triton.fla import rwkv7_kk_pre
-            from vllm_ascend.ops.triton.fla import rwkv7_cast4
-            from vllm_ascend.ops.triton.fla import rwkv7_gates
 
             # Use staticmethod to prevent functions from becoming bound methods
             # when accessed via instance. Without this, Python's descriptor
@@ -467,7 +465,7 @@ def _patch_rwkv7_recurrent_scan():
         v: torch.Tensor,
         kk: torch.Tensor,
         a: torch.Tensor,
-        initial_state: Optional[torch.Tensor],
+        initial_state: torch.Tensor | None,
     ):
         """
         Ascend-optimized recurrent scan that dispatches to fused kernel when safe.
@@ -587,7 +585,7 @@ def _patch_rwkv7_recurrent_scan_varlen():
         kk: torch.Tensor,
         a: torch.Tensor,
         query_start_loc: torch.Tensor,
-        initial_state: Optional[torch.Tensor],
+        initial_state: torch.Tensor | None,
     ):
         """
         Ascend-optimized varlen recurrent scan.
@@ -1580,6 +1578,192 @@ def _patch_linear_attention_metadata():
     builder._RWKV7_CACHE_ALL_PATCHED = True
 
 
+
+# ---------------------------------------------------------------------------
+# Decode fusion: recurrent state update + output epilogue in one kernel
+# ---------------------------------------------------------------------------
+# ``forward_decode_batch_with_cache`` currently launches the recurrent T1 cache
+# kernel and then ``_finalize_attention_output`` (group norm + recurrent
+# correction + gating) on its FP32 ``[B, H, V]`` buffer.  Both are keyed by a
+# single (batch, head) pair and every extra input the epilogue reads (r, k, v)
+# is already live in the recurrent kernel's registers, so the chain folds into
+# one launch.  The FP32 reduction buffer never reaches HBM: at B=128 that was
+# measured at ~4.6 ms of the ~30 ms decode step.  Arithmetic is identical.
+_FUSED_DECODE_EPILOGUE = (
+    os.environ.get("VLLM_ASCEND_RWKV7_FUSED_DECODE_EPILOGUE", "1") != "0"
+)
+_FUSED_DECODE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _cached_epilogue_params(self):
+    """Lazily cache the local FP32 (r_k, gnorm weight, gnorm bias) slices."""
+    local_r_k = getattr(self, "_ascend_r_k_fp32", None)
+    if local_r_k is None:
+        local_r_k = (
+            self.r_k[
+                self.tp_rank
+                * self.local_num_heads : (self.tp_rank + 1)
+                * self.local_num_heads
+            ]
+            .to(torch.float32)
+            .contiguous()
+        )
+        self._ascend_r_k_fp32 = local_r_k
+    local_w = getattr(self, "_ascend_gnorm_w_fp32", None)
+    if local_w is None:
+        local_w = (
+            self.g_norm.weight[self.value_start : self.value_end]
+            .to(torch.float32)
+            .contiguous()
+        )
+        self._ascend_gnorm_w_fp32 = local_w
+    local_b = getattr(self, "_ascend_gnorm_b_fp32", None)
+    if local_b is None:
+        local_b = (
+            self.g_norm.bias[self.value_start : self.value_end]
+            .to(torch.float32)
+            .contiguous()
+        )
+        self._ascend_gnorm_b_fp32 = local_b
+    return local_r_k, local_w, local_b
+
+
+def _can_use_fused_decode(
+    self,
+    recurrent_cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    w: torch.Tensor,
+    kk: torch.Tensor,
+    a: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    r: torch.Tensor,
+    g: torch.Tensor,
+) -> bool:
+    """Guard for the fused recurrent+epilogue kernel (mirrors both stock guards)."""
+    if not _FUSED_DECODE_EPILOGUE:
+        return False
+    if (
+        envs_ascend.VLLM_ASCEND_RWKV7_DISABLE_TRITON
+        or not _RWKV7_CONFIG.operator_enabled("epilogue")
+        or not _RWKV7_CONFIG.recurrent_enabled()
+        or not _RWKV7_CONFIG.recurrent_backend.uses_triton_t1
+    ):
+        return False
+    if not _is_npu_available() or recurrent_cache.device.type != "npu":
+        return False
+    if recurrent_cache.ndim != 4 or recurrent_cache.dtype != torch.float32:
+        return False
+    _, H, D, V = recurrent_cache.shape
+    if D != 64 or V != 64:
+        return False
+    B = slot_ids.shape[0]
+    if slot_ids.dtype != torch.long or not slot_ids.is_contiguous():
+        return False
+    for t in (w, kk, a, k, v, r):
+        if t.dtype != torch.float32 or not t.is_contiguous():
+            return False
+    if (
+        w.shape != (B, H, D)
+        or kk.shape != (B, H, D)
+        or a.shape != (B, H, D)
+        or k.shape != (B, H, D)
+        or r.shape != (B, H, D)
+        or v.shape != (B, H, V)
+    ):
+        return False
+    if g.dtype not in _FUSED_DECODE_DTYPES or not g.is_contiguous():
+        return False
+    if g.shape != (B, H * V):
+        return False
+    local_r_k, local_w, local_b = _cached_epilogue_params(self)
+    if (
+        local_r_k.shape != (H, D)
+        or local_w.shape != (H * V,)
+        or local_b.shape != (H * V,)
+    ):
+        return False
+    return all(t.is_contiguous() for t in (local_r_k, local_w, local_b))
+
+
+def _patch_decode_fused_epilogue():
+    """Replace ``forward_decode_batch_with_cache`` with a fused-kernel version."""
+    try:
+        rwkv7_module = importlib.import_module("vllm_ascend.models.rwkv7")
+        RWKV7Attention = rwkv7_module.RWKV7Attention
+        from vllm_ascend.ops.triton.fla.rwkv7_recurrent_t1_cache import (
+            rwkv7_recurrent_cache_rows_dense,
+        )
+        shift_delta = rwkv7_module._shift_delta
+    except ImportError:
+        return
+
+    if getattr(RWKV7Attention, "_ASCEND_DECODE_FUSED", False):
+        return
+
+    original = RWKV7Attention.forward_decode_batch_with_cache
+
+    def forward_decode_batch_with_cache(
+        self, hidden_states, recurrent_cache, slot_ids, cached_shift_state, v_first
+    ):
+        # Reuse the branch's fused shift-delta kernel instead of the plain
+        # cast+sub the champion tree used; same arithmetic, one fewer launch.
+        delta = shift_delta(cached_shift_state, hidden_states)
+        r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
+            hidden_states, delta, v_first
+        )
+        output = None
+        if rwkv7_recurrent_cache_rows_dense(
+            recurrent_cache
+        ) and _can_use_fused_decode(
+            self, recurrent_cache, slot_ids, w, kk, a, k, v, r, g
+        ):
+            from vllm_ascend.ops.triton.fla.rwkv7_recurrent_epilogue_fused import (
+                rwkv7_recurrent_epilogue_fused,
+            )
+
+            try:
+                local_r_k, local_w, local_b = _cached_epilogue_params(self)
+                fused_out = rwkv7_recurrent_epilogue_fused(
+                    recurrent_cache,
+                    slot_ids,
+                    w,
+                    kk,
+                    a,
+                    k,
+                    v,
+                    r,
+                    local_r_k,
+                    local_w,
+                    local_b,
+                    g,
+                    self.g_norm.eps,
+                    hidden_states.dtype,
+                )
+            except Exception:
+                dispatch_fallback(DispatchKind.EPILOGUE, "fused_kernel_exception")
+                fused_out = None
+            if fused_out is not None:
+                dispatch_hit(DispatchKind.EPILOGUE)
+                if _can_use_direct_linear(self.o_proj, fused_out):
+                    output = _direct_linear(self.o_proj, fused_out)
+                else:
+                    output, _ = self.o_proj(fused_out)
+        if output is None:
+            return original(
+                self,
+                hidden_states,
+                recurrent_cache,
+                slot_ids,
+                cached_shift_state,
+                v_first,
+            )
+        return output, hidden_states, v_first_out
+
+    RWKV7Attention.forward_decode_batch_with_cache = forward_decode_batch_with_cache
+    RWKV7Attention._ASCEND_DECODE_FUSED = True
+
+
 def apply_patch():
     """
     Apply the RWKV7 Ascend patch.
@@ -1604,6 +1788,7 @@ def apply_patch():
     _patch_lora_forward()
     _patch_prefill_entrypoints()
     _patch_linear_attention_metadata()
+    _patch_decode_fused_epilogue()
 
 
 # Apply the patch when this module is imported
