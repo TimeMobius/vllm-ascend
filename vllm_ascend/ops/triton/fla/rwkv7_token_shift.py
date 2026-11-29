@@ -16,18 +16,25 @@ This module computes the same two results in one launch:
 * ``final_state[r] = x[end_r - 1]``, the row each request's shift cache must
   hold after the step.
 
-Two tiny scatters map token positions to request indices; everything else is
-one Triton kernel. The Python wrapper falls back to the reference
-implementation whenever a precondition does not hold, so behaviour never
-regresses.
+The kernel derives both kinds of boundary from ``query_start_loc`` directly, so
+the wrapper no longer materialises position-to-request maps with two
+``torch.full`` + two scatter launches per layer (those maps cost more host time
+than the kernel itself). The wrapper falls back to the reference implementation
+whenever a precondition does not hold, so behaviour never regresses.
 """
 
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.ops.triton.fast_launch import fast_launch
+
 __all__ = ["token_shift_varlen_fused", "can_use_token_shift_varlen"]
 
 _BLOCK_D: int = 2048
+# Upper bound on the requests one launch can map. ``max_num_seqs`` defaults to
+# 128; larger batches keep the reference implementation instead of paying a
+# grid-wide search per program.
+_MAX_REQS: int = 128
 
 
 def can_use_token_shift_varlen(
@@ -52,57 +59,72 @@ def can_use_token_shift_varlen(
         return False
     if cached_state.shape[0] != query_start_loc.numel() - 1:
         return False
+    if cached_state.shape[0] > _MAX_REQS:
+        return False
     if query_start_loc.device != hidden_states.device:
         return False
     return query_start_loc.dtype in (torch.int32, torch.int64)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_reqs"])
 def _token_shift_varlen_kernel(
     x_ptr,
     delta_ptr,
     cache_ptr,
-    req_first_ptr,
-    req_last_ptr,
+    qsl_ptr,
     final_ptr,
-    T,
-    D,
+    dim,
+    num_reqs,
     BLOCK_D: tl.constexpr,
+    MAX_REQS: tl.constexpr,
 ):
     """One program per (token, feature tile)."""
     t = tl.program_id(0)
     d_block = tl.program_id(1)
     d_offsets = d_block * BLOCK_D + tl.arange(0, BLOCK_D)
-    d_mask = d_offsets < D
+    d_mask = d_offsets < dim
 
-    row = x_ptr + t.to(tl.int64) * D + d_offsets
+    # ``query_start_loc`` holds the first token of every request; a request's
+    # last token is one before the next start. Compare this program's token
+    # against both boundaries instead of materialising position maps on the
+    # host (two ``torch.full`` + two scatter launches per shift).
+    r_offsets = tl.arange(0, MAX_REQS)
+    r_mask = r_offsets < num_reqs
+    starts = tl.load(qsl_ptr + r_offsets, mask=r_mask, other=-1)
+    ends = tl.load(qsl_ptr + r_offsets + 1, mask=r_mask, other=0) - 1
+    is_first = starts == t
+    is_last = ends == t
+    first_req = tl.sum(tl.where(is_first, r_offsets, 0))
+    last_req = tl.sum(tl.where(is_last, r_offsets, 0))
+    has_first = tl.sum(is_first.to(tl.int32)) > 0
+    has_last = tl.sum(is_last.to(tl.int32)) > 0
+
+    row = x_ptr + t.to(tl.int64) * dim + d_offsets
     cur = tl.load(row, mask=d_mask, other=0.0)
 
-    first_req = tl.load(req_first_ptr + t)
     has_prev = t > 0
     prev = tl.load(
-        x_ptr + (t.to(tl.int64) - 1) * D + d_offsets,
+        x_ptr + (t.to(tl.int64) - 1) * dim + d_offsets,
         mask=d_mask & has_prev,
         other=0.0,
     )
     cache_row = tl.load(
-        cache_ptr + first_req.to(tl.int64) * D + d_offsets,
-        mask=d_mask & (first_req >= 0),
+        cache_ptr + first_req.to(tl.int64) * dim + d_offsets,
+        mask=d_mask & has_first,
         other=0.0,
     )
-    base = tl.where(first_req >= 0, cache_row, prev)
-    base = tl.where(has_prev | (first_req >= 0), base, 0.0)
+    base = tl.where(has_first, cache_row, prev)
+    base = tl.where(has_first | has_prev, base, 0.0)
     # The reference rounds the cached row to the activation dtype before
     # subtracting (``cached_state.to(hidden.dtype) - hidden[0]``); doing the
     # subtraction in fp32 and rounding once afterwards differs by an ulp.
     base = base.to(cur.dtype)
-    tl.store(delta_ptr + t.to(tl.int64) * D + d_offsets, base - cur, mask=d_mask)
+    tl.store(delta_ptr + t.to(tl.int64) * dim + d_offsets, base - cur, mask=d_mask)
 
-    last_req = tl.load(req_last_ptr + t)
     tl.store(
-        final_ptr + last_req.to(tl.int64) * D + d_offsets,
+        final_ptr + last_req.to(tl.int64) * dim + d_offsets,
         cur,
-        mask=d_mask & (last_req >= 0),
+        mask=d_mask & has_last,
     )
 
 
@@ -112,31 +134,26 @@ def token_shift_varlen_fused(
     cached_state: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``delta`` plus per-request ``final_state`` for a varlen batch."""
-    T, D = hidden_states.shape
+    D = hidden_states.shape[1]
     num_reqs = query_start_loc.numel() - 1
-    device = hidden_states.device
-
-    # Position -> request maps. ``-1`` marks positions that are not a sequence
-    # boundary (resp. not a sequence tail); the kernel keys off the sign.
-    req_first = torch.full((T,), -1, dtype=torch.int32, device=device)
-    req_last = torch.full((T,), -1, dtype=torch.int32, device=device)
-    req_ids = torch.arange(num_reqs, dtype=torch.int32, device=device)
-    req_first[query_start_loc[:-1].to(torch.long)] = req_ids
-    req_last[(query_start_loc[1:] - 1).to(torch.long)] = req_ids
 
     delta = torch.empty_like(hidden_states)
     final_state = torch.empty_like(cached_state)
-    grid = (T, triton.cdiv(D, _BLOCK_D))
-    _token_shift_varlen_kernel[grid](
-        hidden_states,
-        delta,
-        cached_state,
-        req_first,
-        req_last,
-        final_state,
-        T,
-        D,
-        BLOCK_D=_BLOCK_D,
+    grid = (hidden_states.shape[0], triton.cdiv(D, _BLOCK_D))
+    fast_launch(
+        _token_shift_varlen_kernel,
+        grid,
+        (
+            hidden_states,
+            delta,
+            cached_state,
+            query_start_loc,
+            final_state,
+            D,
+            num_reqs,
+            _BLOCK_D,
+            _MAX_REQS,
+        ),
         num_warps=4,
     )
     return delta, final_state

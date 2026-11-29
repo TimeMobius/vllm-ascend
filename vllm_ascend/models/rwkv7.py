@@ -73,14 +73,14 @@ from vllm_ascend.ops.triton.mamba.state_index import (
     scatter_ssm_states_pair_,
 )
 
-# Fused varlen token shift (one Triton launch instead of ~8 eager ops).
-# Measured on 910B3 with paired boots: the reference decomposition wins for
-# real prefill batches (256 tok 426 vs 460 ms, 1024 tok 432 vs 482 ms), because
-# the reference issues a handful of full-width vectorised ops while the fused
-# kernel runs one small program per token. Keep it behind an opt-in switch as a
-# starting point for a tile-per-row variant.
+# Fused varlen token shift: one Triton launch plus two output allocations.
+# The kernel derives both request boundaries from ``query_start_loc`` in
+# registers, so the wrapper no longer materialises position-to-request maps
+# with two ``torch.full`` + two scatter launches per layer. That host work, not
+# the kernel, was why the earlier fused variant lost to the eager
+# decomposition; the switch stays so A/B boots can restore the eager path.
 _RWKV7_TOKEN_SHIFT_FUSED = os.getenv(
-    "VLLM_ASCEND_RWKV7_ENABLE_TOKEN_SHIFT_FUSED", "0"
+    "VLLM_ASCEND_RWKV7_ENABLE_TOKEN_SHIFT_FUSED", "1"
 ).strip().lower() not in ("", "0", "false", "no", "off")
 
 # Snapshot the RWKV7 configuration once per process so the dispatch hot paths
