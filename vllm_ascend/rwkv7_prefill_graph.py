@@ -42,7 +42,7 @@ _ENV_DEBUG: Final = "VLLM_ASCEND_RWKV7_PREFILL_DEBUG"
 #: replays the smallest bucket at or above its token count, so the stride keeps
 #: the wasted padding under 2x.  Every bucket costs one static-kernel
 #: compilation at startup (~35 s per bucket on 910B), so the list stays short.
-DEFAULT_PREFILL_SIZES: Final[tuple[int, ...]] = (64, 128, 256, 512, 1024, 2048)
+DEFAULT_PREFILL_SIZES: Final[tuple[int, ...]] = (64, 128, 256, 512, 1024, 2048, 4096, 8192)
 
 
 def enabled() -> bool:
@@ -59,7 +59,39 @@ def prefill_sizes() -> tuple[int, ...]:
     return tuple(size for size in sizes if size > 0)
 
 
+#: Metadata row count the piecewise prefill graph being replayed was captured
+#: with.  The runner knows it from the dispatched descriptor; the attention
+#: metadata builder has to pad the batch metadata to it, because the captured
+#: graph's slicing was frozen at that width.  ``None`` means "not a captured
+#: prefill step".
+_active_rows: int | None = None
+#: Whether the current batch will take the block's prefill branch on every row
+#: (no decodes), which is the only shape a captured prefill graph can replay.
+_pure_prefill: bool = False
+
 _debug_counts: dict[str, int] = {}
+
+
+def set_active_rows(rows: int | None) -> None:
+    """Record the row count of the captured prefill graph that will replay."""
+    global _active_rows
+    _active_rows = rows
+
+
+def active_rows() -> int | None:
+    """Row count the captured prefill graph expects, if one will replay."""
+    return _active_rows
+
+
+def set_pure_prefill(pure: bool) -> None:
+    """Record whether the current batch is a pure prefill."""
+    global _pure_prefill
+    _pure_prefill = bool(pure)
+
+
+def pure_prefill() -> bool:
+    """Whether the current batch is a pure prefill (every row has >= 2 tokens)."""
+    return _pure_prefill
 
 
 def debug(key: str, message: str, *args: object) -> None:
@@ -73,3 +105,40 @@ def debug(key: str, message: str, *args: object) -> None:
     from vllm.logger import init_logger
 
     init_logger("vllm_ascend.rwkv7_prefill").info(message, *args)
+
+
+#: Hard ceiling on the captured request-row width. The replay pays a per-row
+#: cost (state gather/scatter plus the per-request checkpoint export), which
+#: measured ~2x the eager step once a graph carried 128 rows; 64 rows keeps the
+#: wave replay ahead of the eager block, and wider batches keep the eager path.
+MAX_GRAPH_ROWS: Final[int] = int(os.getenv("VLLM_ASCEND_RWKV7_PREFILL_MAX_ROWS", "64"))
+
+
+def rows_for_bucket(bucket: int, max_num_reqs: int) -> int:
+    """Number of request rows a captured prefill bucket is built with.
+
+    Two tokens per dummy request keeps the capture batch on the block's
+    prefill branch, so the row count is bounded by half the bucket and by
+    :data:`MAX_GRAPH_ROWS`.
+    """
+    return min(max(bucket // 2, 1), max_num_reqs, MAX_GRAPH_ROWS)
+
+
+_step_logs = 0
+
+
+def debug_step(num_reqs: int, num_tokens: int, wall_ms: float, dummy_run: bool) -> None:
+    """Log one engine step's wall time (``..._DEBUG=1``, first 400 steps)."""
+    global _step_logs
+    if _step_logs >= 400 or os.getenv(_ENV_DEBUG, "0").strip().lower() in ("", "0", "false", "no", "off"):
+        return
+    _step_logs += 1
+    from vllm.logger import init_logger
+
+    init_logger("vllm_ascend.rwkv7_prefill").info(
+        "rwkv7 step wall: %.1f ms reqs=%s tokens=%s dummy=%s",
+        wall_ms,
+        num_reqs,
+        num_tokens,
+        dummy_run,
+    )

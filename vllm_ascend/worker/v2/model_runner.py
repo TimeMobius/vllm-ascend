@@ -18,6 +18,7 @@
 #
 
 import inspect
+import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -53,6 +54,7 @@ from vllm.v1.worker.gpu.model_runner import (
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
+from vllm_ascend import rwkv7_prefill_graph
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -741,6 +743,7 @@ class NPUModelRunner(GPUModelRunner):
         )
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
+        step_started = time.perf_counter()
         with dp_coordination_context:
             try:
                 output = super().execute_model(
@@ -755,6 +758,15 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                # The captured-prefill row width is only meaningful for the
+                # metadata this step builds; clear it before the next dispatch.
+                rwkv7_prefill_graph.set_active_rows(None)
+                rwkv7_prefill_graph.debug_step(
+                    len(scheduler_output.num_scheduled_tokens),
+                    scheduler_output.total_num_scheduled_tokens,
+                    (time.perf_counter() - step_started) * 1000.0,
+                    dummy_run,
+                )
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -869,6 +881,17 @@ class NPUModelRunner(GPUModelRunner):
         if self._uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
+        # A captured RWKV7 prefill graph replays the block's prefill branch over
+        # every row, so it can only serve a batch whose rows all carry at least
+        # two tokens (one-token rows are the metadata's decode rows). Record it
+        # here, before graph dispatch asks for it.
+        if batch_state is None:
+            rwkv7_prefill_graph.set_pure_prefill(False)
+        else:
+            scheduled = batch_state.num_scheduled_tokens
+            rwkv7_prefill_graph.set_pure_prefill(
+                bool(batch_state.has_prefill) and scheduled.size > 0 and bool((scheduled >= 2).all())
+            )
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
@@ -1166,6 +1189,14 @@ class NPUModelRunner(GPUModelRunner):
     ) -> AscendInputBatch:
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
+        #
+        # A captured prefill graph pads the batch metadata to the number of
+        # request rows it was captured with; publish that width so the linear
+        # attention metadata builder can pad the per-step metadata to match.
+        rows = None
+        if batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+            rows = rwkv7_prefill_graph.rows_for_bucket(batch_desc.num_tokens, self.max_num_reqs)
+        rwkv7_prefill_graph.set_active_rows(rows)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_dummy_attn(

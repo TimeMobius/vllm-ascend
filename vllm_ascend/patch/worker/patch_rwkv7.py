@@ -42,11 +42,16 @@ import torch
 import torch.nn.functional as F
 
 from vllm_ascend import envs as envs_ascend
+from vllm_ascend import rwkv7_prefill_graph
 from vllm_ascend.profiler.rwkv7_counters import (
     dispatch_fallback,
     dispatch_hit,
     DispatchKind,
 )
+
+#: Slot id a captured graph's padding request rows carry: negative marks a row
+#: no request occupies, which the SSM scatter skips.
+PADDING_SLOT_ID = -1
 
 # Snapshot the resolved RWKV7 config once per process; the dispatch guards read
 # this snapshot instead of re-parsing environment variables on each call.
@@ -1156,71 +1161,95 @@ def _apply_stable_prefill_plan(
     metadata,
     common_attn_metadata,
 ) -> None:
-    """Point a single-request prefill at persistent metadata buffers.
+    """Pad a pure-prefill batch's metadata to the captured graph's row width.
 
-    A replayed prefill graph reads the addresses that were live at capture, so
-    the batch metadata has to live in fixed buffers whose contents are
-    refreshed every step. Shapes have to be fixed too: the checkpoint plan is
-    therefore padded to exactly one row per request (the shape the builder
-    advertises through ``num_prefill_checkpoint_blocks=1``), using the last
-    token of the chunk as a harmless stand-in when the scheduler did not
-    reserve a boundary slot - the row then carries the final state, which this
-    pass writes to the request's own output slot anyway.
+    A replayed prefill graph reads the addresses that were live at capture and
+    slices them at the width it was captured with, so the batch metadata has to
+    live in fixed buffers whose contents are refreshed every step *and* be
+    padded to that width. Rows past the real requests become zero-length
+    requests whose state slots are the null block, which the SSM scatter skips.
+
+    The checkpoint plan is padded to exactly one row per request row - the
+    shape the builder advertises through ``num_prefill_checkpoint_blocks=1`` -
+    using the last token of the chunk as a harmless stand-in when the scheduler
+    did not reserve a boundary slot: that row then carries the final state,
+    which this pass writes to the request's own output slot anyway.
     """
-    state_indices = metadata.state_indices_tensor
-    if metadata.num_prefills != 1 or metadata.num_decodes != 0:
+    if metadata.num_decodes != 0 or metadata.num_prefills < 1:
         return
-    if state_indices.shape[0] != 1:
+    real_rows = metadata.num_prefills
+    graph_rows = rwkv7_prefill_graph.active_rows()
+    rows = graph_rows if graph_rows and graph_rows >= real_rows else real_rows
+    if rows > builder._rwkv7_pf_state_indices.numel():
         return
 
-    pf_slot = builder._rwkv7_pf_state_indices[:1]
-    pf_slot.copy_(state_indices[:1])
+    # 1) State slots: real rows first, then the null block for padded rows.
+    pf_slots = builder._rwkv7_pf_state_indices[:rows]
+    pf_slots[:real_rows].copy_(metadata.state_indices_tensor[:real_rows])
+    pf_slots[real_rows:].fill_(PADDING_SLOT_ID)
 
-    query_start_loc = common_attn_metadata.query_start_loc[:2]
-    seq_lens = common_attn_metadata.seq_lens[:1]
-    query_len = (query_start_loc[1:2] - query_start_loc[0:1]).to(torch.long)
+    # 2) Query bounds. The runner writes the token tail into the whole
+    #    ``query_start_loc`` buffer, so the padded rows are zero length.
+    query_start_loc = common_attn_metadata.query_start_loc[: rows + 1]
+    query_lens = query_start_loc[1 : real_rows + 1] - query_start_loc[:real_rows]
+    has_initial_state = builder._rwkv7_pf_has_initial_state[:rows]
+    has_initial_state[:real_rows].copy_(
+        common_attn_metadata.seq_lens[:real_rows] > query_lens.to(torch.int32)
+    )
+    has_initial_state[real_rows:].fill_(False)
 
+    # 3) Checkpoint plan: exactly one row per request row.
     checkpoint = metadata.checkpoint
     if checkpoint is None:
-        offsets = query_len.new_zeros(1)
+        offsets = query_lens.new_zeros(real_rows, dtype=torch.long)
         checkpoint_slots = offsets
     else:
-        offsets = checkpoint.checkpoint_offsets[:1].to(torch.long)
-        checkpoint_slots = checkpoint.state_indices[:1].to(torch.long)
+        offsets = checkpoint.checkpoint_offsets[:real_rows].to(torch.long)
+        checkpoint_slots = checkpoint.state_indices[:real_rows].to(torch.long)
     valid = (offsets > 0) & (checkpoint_slots != 0)
-    local_positions = torch.where(valid, offsets - 1, query_len - 1)
-    checkpoint_targets = torch.where(valid, checkpoint_slots, pf_slot.to(torch.long))
-
-    builder._rwkv7_pf_ckpt_positions[:1].copy_(local_positions)
-    builder._rwkv7_pf_ckpt_abs_positions[:1].copy_(
-        query_start_loc[0:1].to(torch.long) + local_positions
+    local_positions = builder._rwkv7_pf_ckpt_positions[:rows]
+    local_positions[:real_rows].copy_(
+        torch.where(valid, offsets - 1, query_lens.to(torch.long) - 1)
     )
-    builder._rwkv7_pf_all_slot_ids[0:1].copy_(checkpoint_targets)
-    builder._rwkv7_pf_all_slot_ids[1:2].copy_(pf_slot)
-    builder._rwkv7_pf_slot_ids[:1].copy_(pf_slot)
-    builder._rwkv7_pf_has_initial_state[:1].copy_(
-        seq_lens > query_len.to(torch.int32)
+    local_positions[real_rows:].zero_()
+    absolute_positions = builder._rwkv7_pf_ckpt_abs_positions[:rows]
+    absolute_positions[:real_rows].copy_(
+        query_start_loc[:real_rows].to(torch.long) + local_positions[:real_rows]
     )
-
-    from vllm_ascend import rwkv7_prefill_graph
+    absolute_positions[real_rows:].zero_()
+    all_slot_ids = builder._rwkv7_pf_all_slot_ids[: 2 * rows]
+    # A request without a reserved boundary slot exports nothing: sending its
+    # stand-in row to the padding slot keeps the row count fixed without
+    # writing the same slot twice (the winner of a duplicate scatter is not
+    # defined, and that would make replay non-deterministic).
+    all_slot_ids[:real_rows].copy_(
+        torch.where(valid, checkpoint_slots, torch.full_like(checkpoint_slots, PADDING_SLOT_ID))
+    )
+    all_slot_ids[real_rows:rows].fill_(PADDING_SLOT_ID)
+    all_slot_ids[rows : rows + real_rows].copy_(pf_slots[:real_rows])
+    all_slot_ids[rows + real_rows :].fill_(PADDING_SLOT_ID)
+    builder._rwkv7_pf_ckpt_offsets[: rows + 1].copy_(
+        builder._rwkv7_pf_ckpt_arange[: rows + 1]
+    )
+    prefill_slot_ids = builder._rwkv7_pf_slot_ids[:rows]
+    prefill_slot_ids.copy_(pf_slots)
 
     rwkv7_prefill_graph.debug(
         f"plan-{metadata.num_prefill_tokens}",
-        "rwkv7 prefill plan: num_prefill_tokens=%s",
+        "rwkv7 prefill plan: num_prefill_tokens=%s rows=%s real_rows=%s",
         metadata.num_prefill_tokens,
+        rows,
+        real_rows,
     )
-    metadata.state_indices_tensor = pf_slot
-    # The row count is fixed by construction, so the recurrent kernel never has
-    # to read it back from the device (a host sync, illegal during capture).
-    metadata.prefill_checkpoint_rows = 1
+    metadata.state_indices_tensor = pf_slots
     metadata.prefill_checkpoint = (
-        builder._rwkv7_pf_ckpt_positions[:1],
-        builder._rwkv7_pf_ckpt_offsets[:2],
-        builder._rwkv7_pf_ckpt_abs_positions[:1],
-        builder._rwkv7_pf_all_slot_ids[:2],
-        builder._rwkv7_pf_slot_ids[:1],
+        local_positions,
+        builder._rwkv7_pf_ckpt_offsets[: rows + 1],
+        absolute_positions,
+        all_slot_ids,
+        prefill_slot_ids,
         query_start_loc,
-        builder._rwkv7_pf_has_initial_state[:1],
+        has_initial_state,
     )
 
 
@@ -1347,13 +1376,15 @@ def _patch_linear_attention_metadata():
             self._rwkv7_pf_ckpt_positions = torch.empty(
                 rows, dtype=torch.long, device=device
             )
-            # One padded checkpoint row per request: RWKV7 advertises a single
-            # internal prefill checkpoint, and a fixed row count is what keeps
-            # the replay shapes identical to the capture shapes.
+            # One padded checkpoint row per request row: RWKV7 advertises a
+            # single internal prefill checkpoint, and a fixed row count is what
+            # keeps the replay shapes identical to the capture shapes.
             self._rwkv7_pf_ckpt_offsets = torch.zeros(
                 (rows + 1,), dtype=torch.long, device=device
             )
-            self._rwkv7_pf_ckpt_offsets[1:] = 1
+            self._rwkv7_pf_ckpt_arange = torch.arange(
+                rows + 1, dtype=torch.long, device=device
+            )
             self._rwkv7_pf_ckpt_abs_positions = torch.empty(
                 rows, dtype=torch.long, device=device
             )

@@ -92,8 +92,13 @@ def _token_shift_varlen_kernel(
     r_mask = r_offsets < num_reqs
     starts = tl.load(qsl_ptr + r_offsets, mask=r_mask, other=-1)
     ends = tl.load(qsl_ptr + r_offsets + 1, mask=r_mask, other=0) - 1
-    is_first = starts == t
-    is_last = ends == t
+    # An empty request (a padding row of a captured graph) starts where the
+    # next one starts and "ends" one token before it, so it would claim both a
+    # boundary it does not own and, for the trailing rows, sum several request
+    # ids into an out-of-range row index.
+    non_empty = ends >= starts
+    is_first = (starts == t) & non_empty
+    is_last = (ends == t) & non_empty
     first_req = tl.sum(tl.where(is_first, r_offsets, 0))
     last_req = tl.sum(tl.where(is_last, r_offsets, 0))
     has_first = tl.sum(is_first.to(tl.int32)) > 0

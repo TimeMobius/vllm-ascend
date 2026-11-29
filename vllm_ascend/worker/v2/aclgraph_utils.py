@@ -158,12 +158,17 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         prefill_descs = [desc for desc in prefill_descs if desc.num_tokens in buckets]
         if not prefill_descs:
             return
+        self._capture_descs[CUDAGraphMode.PIECEWISE] = prefill_descs
         # ``max_query_len`` stays None: the runner dispatches a prefill batch
         # with ``max_query_len=None`` on purpose (a varlen decode graph must not
         # admit a short prefill), and ``_is_compatible`` rejects a descriptor
         # that constrains it. The prefill-shaped capture dummy is set up in
         # ``capture`` instead.
-        self._capture_descs[CUDAGraphMode.PIECEWISE] = [replace(desc, num_reqs=1) for desc in prefill_descs]
+        #
+        # ``num_reqs`` stays None so the runner keeps the real request count
+        # (and therefore its block-table rows) at replay; the row width the
+        # graph bakes in is applied to the capture-only descriptors in
+        # ``capture`` and to the metadata in ``_apply_stable_prefill_plan``.
         self._rebuild_candidates()
 
     def _rebuild_candidates(self) -> None:
@@ -214,29 +219,41 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 desc.cg_mode.name,
                 desc.num_tokens,
             )
-        if (
-            getattr(self, "_rwkv7_prefill_graph", False)
-            and desc.cg_mode == CUDAGraphMode.PIECEWISE
-            and (num_reqs != 1 or uniform_token_count is not None)
-        ):
-            # The captured piecewise graph holds the single-request prefill
-            # branch; a different batch shape would replay the wrong algorithm,
-            # so keep it on the eager block.
-            rwkv7_prefill_graph.debug(
-                "dispatch-downgrade",
-                "rwkv7 prefill dispatch: downgrading %s/%s to eager (num_reqs=%s uniform=%s)",
-                desc.cg_mode.name,
-                desc.num_tokens,
-                num_reqs,
-                uniform_token_count,
+        if getattr(self, "_rwkv7_prefill_graph", False) and desc.cg_mode == CUDAGraphMode.PIECEWISE:
+            rows = rwkv7_prefill_graph.rows_for_bucket(desc.num_tokens, self.max_num_reqs)
+            # The captured graph replays the block's *prefill* branch over
+            # ``rows`` fixed metadata rows, so the batch must be a pure
+            # prefill that fits them. Exact-size batches additionally need one
+            # token of padding: the zero-length padded request rows index the
+            # token axis at the batch end, which only stays inside the captured
+            # token buffer while the batch is shorter than the bucket.
+            token_padding = num_tokens < desc.num_tokens
+            downgrade = (
+                uniform_token_count is not None
+                or not rwkv7_prefill_graph.pure_prefill()
+                or num_reqs > rows
+                or not (token_padding or num_reqs == rows)
             )
-            return BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.NONE,
-                num_tokens=num_tokens,
-                num_reqs=num_reqs,
-                num_active_loras=num_active_loras,
-                num_ubatches=num_ubatches,
-            )
+            if downgrade:
+                rwkv7_prefill_graph.debug(
+                    "dispatch-downgrade",
+                    "rwkv7 prefill dispatch: downgrading %s/%s to eager "
+                    "(num_reqs=%s rows=%s uniform=%s pure=%s padded=%s)",
+                    desc.cg_mode.name,
+                    desc.num_tokens,
+                    num_reqs,
+                    rows,
+                    uniform_token_count,
+                    rwkv7_prefill_graph.pure_prefill(),
+                    token_padding,
+                )
+                return BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE,
+                    num_tokens=num_tokens,
+                    num_reqs=num_reqs,
+                    num_active_loras=num_active_loras,
+                    num_ubatches=num_ubatches,
+                )
         return desc
 
     def init_breakable_cg_runner(self, model: nn.Module) -> None:
@@ -355,7 +372,12 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         original_descs = self._capture_descs.get(CUDAGraphMode.PIECEWISE)
         if prefill_graph and original_descs:
             self._capture_descs[CUDAGraphMode.PIECEWISE] = [
-                replace(desc, max_query_len=desc.num_tokens) for desc in original_descs
+                replace(
+                    desc,
+                    num_reqs=rwkv7_prefill_graph.rows_for_bucket(desc.num_tokens, self.max_num_reqs),
+                    max_query_len=desc.num_tokens,
+                )
+                for desc in original_descs
             ]
         try:
             with communicator_switch():
