@@ -61,8 +61,14 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 try:  # triton-ascend is optional; the reference path stays available without it
     from vllm_ascend.ops.triton.fla.rwkv7_norm import rwkv7_norm as _rwkv7_norm
+    from vllm_ascend.ops.triton.fla.rwkv7_postproj import rwkv7_delta as _rwkv7_delta
+    from vllm_ascend.ops.triton.fla.rwkv7_postproj import (
+        rwkv7_shift_addcmul as _rwkv7_shift_addcmul,
+    )
 except ImportError:  # pragma: no cover - non-triton environments
     _rwkv7_norm = None
+    _rwkv7_delta = None
+    _rwkv7_shift_addcmul = None
 
 from vllm_ascend import envs
 from vllm_ascend.device.device_config import is_310p
@@ -199,6 +205,15 @@ def sqrelu(x: torch.Tensor) -> torch.Tensor:
 
         return rwkv7_sqrelu(x)
     return torch.relu(x).square()
+
+
+def _shift_delta(
+    cached_state: torch.Tensor, hidden_states: torch.Tensor
+) -> torch.Tensor:
+    """``cached_state.to(dtype) - hidden_states`` in one launch when possible."""
+    if _rwkv7_delta is None:
+        return cached_state.to(hidden_states.dtype) - hidden_states
+    return _rwkv7_delta(cached_state, hidden_states)
 
 
 def get_activation_fn(name: str):
@@ -762,8 +777,11 @@ class RWKV7FeedForward(nn.Module):
         hidden_states: torch.Tensor,
         cached_state: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        delta = cached_state.to(hidden_states.dtype) - hidden_states
-        mixed = self._mix_inputs(hidden_states, delta)
+        if _rwkv7_shift_addcmul is None:
+            delta = cached_state.to(hidden_states.dtype) - hidden_states
+            mixed = self._mix_inputs(hidden_states, delta)
+        else:
+            mixed = _rwkv7_shift_addcmul(cached_state, hidden_states, self.x_k)
         hidden, _ = self.key(mixed)
         hidden = self.act_fn(hidden)
         hidden, _ = self.value(hidden)
@@ -1038,7 +1056,7 @@ class RWKV7Attention(nn.Module):
         cached_shift_state: torch.Tensor,
         v_first: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        delta = cached_shift_state.to(hidden_states.dtype) - hidden_states
+        delta = _shift_delta(cached_shift_state, hidden_states)
         r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
             hidden_states,
             delta,
@@ -1225,7 +1243,7 @@ class RWKV7Attention(nn.Module):
         recurrent_state: torch.Tensor,
         v_first: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        delta = cached_shift_state.to(hidden_states.dtype) - hidden_states
+        delta = _shift_delta(cached_shift_state, hidden_states)
         final_shift_state = hidden_states
         r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
             hidden_states,

@@ -22,6 +22,12 @@ unfused path.
 
 ``rwkv7_sqrelu`` fuses the FFN activation ``relu(x) ** 2``, which upstream
 emits as two launches.
+
+``rwkv7_delta`` and ``rwkv7_shift_addcmul`` fold the per-layer token-shift
+arithmetic: ``delta = bf16(cached) - hidden`` is two launches, and the FFN
+variant adds ``hidden + delta * x_k`` on top of it for three.  Both keep the
+bf16 rounding point of the eager chain, so ``mix6`` and the FFN keep seeing
+the same delta values.
 """
 
 import torch
@@ -141,6 +147,52 @@ def rwkv7_sqrelu_fwd_kernel(x, out, numel, BLOCK_SIZE: tl.constexpr):
         tl.store(out + offsets, vals * vals, mask=mask)
 
 
+@triton.jit
+def rwkv7_delta_fwd_kernel(cached, hidden, out, numel, BLOCK_SIZE: tl.constexpr):
+    """delta = round_hidden_dtype(cached_fp32 - hidden)."""
+    pid = tl.program_id(0).to(tl.int64)
+    stride = tl.num_programs(0)
+    num_blocks = (numel + BLOCK_SIZE - 1) // BLOCK_SIZE
+    for block in tl.range(pid, num_blocks, stride):
+        offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < numel
+        cached_vals = tl.load(cached + offsets, mask=mask, other=0.0).to(tl.float32)
+        # The eager chain rounds the fp32 state to the hidden dtype before the
+        # subtraction; keep that rounding so delta matches bit for bit.
+        cached_vals = cached_vals.to(hidden.dtype.element_ty).to(tl.float32)
+        hidden_vals = tl.load(hidden + offsets, mask=mask, other=0.0).to(tl.float32)
+        delta = (cached_vals - hidden_vals).to(hidden.dtype.element_ty)
+        tl.store(out + offsets, delta, mask=mask)
+
+
+@triton.jit
+def rwkv7_shift_addcmul_fwd_kernel(
+    cached,
+    hidden,
+    x_k,
+    out,
+    num_blocks,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCKS_PER_ROW: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """mixed = hidden + round_hidden_dtype(cached_fp32 - hidden) * x_k."""
+    pid = tl.program_id(0).to(tl.int64)
+    stride = tl.num_programs(0)
+    cols_in_block = tl.arange(0, BLOCK_SIZE)
+    for block in tl.range(pid, num_blocks, stride):
+        row = block // BLOCKS_PER_ROW
+        column_start = (block % BLOCKS_PER_ROW) * BLOCK_SIZE
+        offsets = row * HIDDEN_SIZE + column_start + cols_in_block
+        cols = column_start + cols_in_block
+        cached_vals = tl.load(cached + offsets).to(tl.float32)
+        cached_vals = cached_vals.to(hidden.dtype.element_ty).to(tl.float32)
+        hidden_vals = tl.load(hidden + offsets).to(tl.float32)
+        xk_vals = tl.load(x_k + cols).to(tl.float32)
+        delta = (cached_vals - hidden_vals).to(hidden.dtype.element_ty).to(tl.float32)
+        tl.store(out + offsets, hidden_vals + delta * xk_vals)
+
+
 def _triton_usable(*tensors: torch.Tensor | None) -> bool:
     if not HAS_TRITON:
         return False
@@ -156,6 +208,22 @@ def _triton_usable(*tensors: torch.Tensor | None) -> bool:
         if tensor.dtype not in (torch.bfloat16, torch.float16):
             return False
     return True
+
+
+def _pick_row_tile(hidden_size: int) -> int:
+    """Largest power-of-two tile (<=1024) that divides ``hidden_size``.
+
+    The FFN shift kernel broadcasts ``x_k`` per column; a row-tiled geometry
+    keeps the column index free of the per-element integer modulo that
+    dominates the flat kernel on Ascend (see ``rwkv7_mix6``).  Returns 0 when
+    no tile of at least 128 elements divides the row width.
+    """
+    tile = 1024
+    while tile >= 128:
+        if hidden_size % tile == 0:
+            return tile
+        tile //= 2
+    return 0
 
 
 def _launch_grid(numel: int) -> tuple[int, int]:
@@ -286,3 +354,74 @@ def rwkv7_sqrelu(x: torch.Tensor) -> torch.Tensor:
         num_warps=4,
     )
     return out.view(x.shape)
+
+
+def rwkv7_delta_reference(cached: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+    return cached.to(hidden.dtype) - hidden
+
+
+def rwkv7_delta(cached: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+    """Fused ``cached.to(hidden.dtype) - hidden`` for the token shift."""
+    if (
+        not _triton_usable(hidden)
+        or cached.device != hidden.device
+        or cached.dtype != torch.float32
+        or not cached.is_contiguous()
+        or cached.numel() != hidden.numel()
+    ):
+        return rwkv7_delta_reference(cached, hidden)
+    out = torch.empty_like(hidden)
+    numel = hidden.numel()
+    grid, _ = _launch_grid(numel)
+    rwkv7_delta_fwd_kernel[(grid,)](
+        cached=cached,
+        hidden=hidden,
+        out=out,
+        numel=numel,
+        BLOCK_SIZE=_ELEMENTWISE_BLOCK,
+        num_warps=4,
+    )
+    return out
+
+
+def rwkv7_shift_addcmul_reference(
+    cached: torch.Tensor, hidden: torch.Tensor, x_k: torch.Tensor
+) -> torch.Tensor:
+    delta = cached.to(hidden.dtype) - hidden
+    return hidden.addcmul(delta, x_k)
+
+
+def rwkv7_shift_addcmul(
+    cached: torch.Tensor, hidden: torch.Tensor, x_k: torch.Tensor
+) -> torch.Tensor:
+    """Fused ``hidden + (cached.to(dtype) - hidden) * x_k`` (FFN token shift)."""
+    hidden_size = hidden.shape[-1]
+    tile = _pick_row_tile(hidden_size)
+    if (
+        hidden.dim() != 2
+        or tile == 0
+        or not _triton_usable(hidden, x_k)
+        or x_k.numel() != hidden_size
+        or cached.device != hidden.device
+        or cached.dtype != torch.float32
+        or not cached.is_contiguous()
+        or cached.numel() != hidden.numel()
+        or hidden.numel() % tile != 0
+    ):
+        return rwkv7_shift_addcmul_reference(cached, hidden, x_k)
+    out = torch.empty_like(hidden)
+    num_blocks = hidden.numel() // tile
+    init_device_properties_triton()
+    grid = (min(num_blocks, get_vectorcore_num()),)
+    rwkv7_shift_addcmul_fwd_kernel[grid](
+        cached=cached,
+        hidden=hidden,
+        x_k=x_k,
+        out=out,
+        num_blocks=num_blocks,
+        HIDDEN_SIZE=hidden_size,
+        BLOCKS_PER_ROW=hidden_size // tile,
+        BLOCK_SIZE=tile,
+        num_warps=4,
+    )
+    return out
