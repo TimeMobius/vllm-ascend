@@ -43,12 +43,13 @@ def test_prefill_sizes_default_and_override(monkeypatch):
 
 @pytest.mark.parametrize(
     ("bucket", "max_reqs", "expected"),
-    [(1, 128, 1), (2, 128, 1), (64, 128, 32), (128, 128, 64), (256, 128, 64), (8192, 128, 64), (256, 8, 8)],
+    [(1, 128, 1), (2, 128, 1), (64, 128, 32), (128, 128, 64), (256, 128, 128), (8192, 128, 128), (256, 8, 8)],
 )
 def test_rows_for_bucket_keeps_two_tokens_per_dummy_request(bucket, max_reqs, expected):
     # A one-token dummy request is classified as a decode row, so the row count
-    # may never exceed half the bucket, and it is capped to bound the replay's
-    # per-row state work.
+    # may never exceed half the bucket; the remaining bound is the engine's own
+    # concurrency (`max_reqs`). A tighter cap would make wide waves fall back to
+    # the eager block for the whole step, which measured far more expensive.
     assert _policy().rows_for_bucket(bucket, max_reqs) == expected
 
 
