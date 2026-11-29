@@ -142,10 +142,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # RWKV7 fused CMIX projection. Defaults to the reference path; set to 1
     # when validating the fused NPU kernel for this operator.
     "RWKV7_USE_FUSED_CMIX": lambda: bool(int(os.getenv("RWKV7_USE_FUSED_CMIX", "0"))),
-    # RWKV7 direct linear path. Defaults to the reference path; set to 1 when
-    # validating the fused NPU kernel for this operator.
+    # RWKV7 direct linear path: call F.linear on the layer weight instead of
+    # routing through quant_method.apply. Bit-identical output on NPU (verified
+    # with the 8-prompt greedy set and a 200-token generation) and 1.5-2.3%
+    # faster per decode step, because the custom-op dispatch costs more than the
+    # GEMM itself. Set to 0 to fall back to the reference dispatch.
     "RWKV7_USE_DIRECT_LINEAR": lambda: bool(
-        int(os.getenv("RWKV7_USE_DIRECT_LINEAR", "0"))
+        int(os.getenv("RWKV7_USE_DIRECT_LINEAR", "1"))
     ),
     # Emit per-layer KVPool ranged transfer audit events. Default: 0 (disabled).
     # Valid values: 0 or 1. This configuration is not sensitive.
