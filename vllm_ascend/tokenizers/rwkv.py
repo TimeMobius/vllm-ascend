@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 from ast import literal_eval
+from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast, overload
@@ -310,6 +311,13 @@ class RWKVTokenizer(TokenizerLike):
             default=0,
         )
         self._special_token_pattern = self._build_special_token_pattern()
+        # ``encode`` is a pure function of the tokenizer, so its result may be
+        # memoised without changing a single output token.  Bounded LRU: chat
+        # traffic that repeats a prompt (fixed benchmark corpus, retries,
+        # regenerations) then costs an OrderedDict lookup instead of a full
+        # trie walk, while distinct prompts keep the original code path.
+        self._encode_memo: OrderedDict[str, list[int]] = OrderedDict()
+        self._encode_memo_limit = 128
         chat_template = metadata.get("chat_template") if metadata else None
         self._chat_template: str | None = chat_template if isinstance(chat_template, str) else None
         bos_token = special_fields.get("bos_token")
@@ -626,11 +634,30 @@ class RWKVTokenizer(TokenizerLike):
         add_special_tokens: bool = True,
     ) -> list[int]:
         del add_special_tokens
+        if not text:
+            return []
+        tokens = self._encode_cached(text)
+        # Copy: callers must never be able to mutate the memoised list.
+        return list(self._apply_truncation(tokens, truncation, max_length))
+
+    def _encode_full(self, text: str) -> list[int]:
         return self._encode_segments(
             self._split_special_tokens(text),
-            truncation=truncation,
-            max_length=max_length,
+            truncation=None,
+            max_length=None,
         )
+
+    def _encode_cached(self, text: str) -> list[int]:
+        memo = self._encode_memo
+        cached = memo.get(text)
+        if cached is not None:
+            memo.move_to_end(text)
+            return cached
+        token_ids = self._encode_full(text)
+        memo[text] = token_ids
+        if len(memo) > self._encode_memo_limit:
+            memo.popitem(last=False)
+        return token_ids
 
     def get_chat_template(
         self,

@@ -7,9 +7,11 @@ generation EOS set is rebuilt from ChatML control tokens (``<|im_end|>`` /
 ``<|endoftext|>``) instead of legacy ``"\\n\\n"`` / empty-string stops.
 """
 
+from collections import OrderedDict
 from typing import Any
 
 from vllm.config import VllmConfig
+from vllm.inputs import TextPrompt, TokensPrompt
 from vllm.renderers.chat_utils import (
     parse_chat_messages,
     parse_chat_messages_async,
@@ -21,7 +23,7 @@ from vllm.renderers.chat_utils.types import (
 from vllm.renderers.base import BaseRenderer
 from vllm.renderers.inputs import DictPrompt
 from vllm.renderers.inputs.preprocess import parse_dec_only_prompt
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import ChatParams, TokenizeParams
 from vllm.tokenizers import cached_get_tokenizer
 
 from vllm_ascend.tokenizers.rwkv import RWKVTokenizer
@@ -29,6 +31,58 @@ from vllm_ascend.tokenizers.rwkv import RWKVTokenizer
 
 class RWKVRenderer(BaseRenderer[RWKVTokenizer]):
     _DEFAULT_STOP_TOKENS = ("<|im_end|>", "<|endoftext|>")
+    # Bounded memo of rendered-prompt -> token ids.  Rendering and tokenisation
+    # are pure functions of the prompt text, so a hit returns exactly what a
+    # fresh render+tokenise would, while chat traffic that repeats a prompt
+    # (fixed system prompt, retries, benchmark waves) skips both steps.
+    _PROMPT_TOKEN_CACHE_SIZE = 256
+
+    def __init__(self, config: VllmConfig, tokenizer: RWKVTokenizer | None) -> None:
+        super().__init__(config, tokenizer)
+        self._prompt_token_cache: OrderedDict[str, list[int]] = OrderedDict()
+
+    def _tokenize_prompt(self, prompt: TextPrompt, params: TokenizeParams) -> TokensPrompt:
+        cache = self._prompt_token_cache
+        if not self._prompt_token_cache_eligible(prompt, params):
+            return super()._tokenize_prompt(prompt, params)
+        text = prompt["prompt"]
+        cached = cache.get(text)
+        if cached is not None:
+            cache.move_to_end(text)
+            return self._build_tokens_prompt(cached, prompt)
+        tokenized = super()._tokenize_prompt(prompt, params)
+        cache[text] = list(tokenized["prompt_token_ids"])
+        if len(cache) > self._PROMPT_TOKEN_CACHE_SIZE:
+            cache.popitem(last=False)
+        return tokenized
+
+    def _prompt_token_cache_eligible(
+        self,
+        prompt: TextPrompt | TokensPrompt,
+        params: TokenizeParams,
+    ) -> bool:
+        """Only the plain, untruncated text -> token ids mapping is memoised."""
+        if "prompt_token_ids" in prompt or "prompt_embeds" in prompt:
+            return False
+        if prompt.get("multi_modal_data") or prompt.get("multi_modal_uuids"):
+            return False
+        if self._wants_offsets(prompt, params):
+            return False
+        encode_kwargs = params.get_encode_kwargs()
+        return (
+            encode_kwargs.get("truncation") is False
+            and encode_kwargs.get("max_length") is None
+            and encode_kwargs.get("add_special_tokens", True) is True
+        )
+
+    async def _tokenize_singleton_prompt_async(self, prompt, params):
+        # The RWKV tokenizer is a pure-Python trie that needs microseconds per
+        # prompt; the shared thread-pool round trip costs more than the encode
+        # itself, so keep the work on the loop instead of offloading it.
+        return self._tokenize_singleton_prompt(prompt, params)
+
+    async def _detokenize_prompt_async(self, prompt):
+        return self._detokenize_prompt(prompt)
 
     @staticmethod
     def _fill_tool_message_names(conversation: list[ConversationMessage]) -> None:
