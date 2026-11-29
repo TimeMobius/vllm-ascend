@@ -8,6 +8,8 @@ import math
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.fast_launch import fast_launch
+
 STATE_IO_BLOCK_SIZE = 1024
 
 
@@ -336,7 +338,9 @@ def gather_ssm_states_pair(
 
     row_size = math.prod(state_a.shape[1:])
     grid = (triton.cdiv(row_size, STATE_IO_BLOCK_SIZE), indices.numel())
-    _gather_ssm_states_pair_kernel[grid](
+    fast_launch(
+        _gather_ssm_states_pair_kernel,
+        grid,
         state_a,
         state_b,
         indices,
@@ -346,8 +350,8 @@ def gather_ssm_states_pair(
         state_a.stride(0),
         indices.stride(0),
         has_initial_state.stride(0),
-        row_size=row_size,
-        BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
+        row_size,
+        STATE_IO_BLOCK_SIZE,
         num_warps=8,
     )
     return out_a, out_b
@@ -379,7 +383,9 @@ def scatter_ssm_states_pair_(
 
     row_size = math.prod(state_a.shape[1:])
     grid = (triton.cdiv(row_size, STATE_IO_BLOCK_SIZE), indices.numel())
-    _scatter_ssm_states_pair_kernel[grid](
+    fast_launch(
+        _scatter_ssm_states_pair_kernel,
+        grid,
         state_a,
         state_b,
         indices,
@@ -388,7 +394,7 @@ def scatter_ssm_states_pair_(
         state_a.stride(0),
         indices.stride(0),
         source_a.stride(0),
-        row_size=row_size,
-        BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
+        row_size,
+        STATE_IO_BLOCK_SIZE,
         num_warps=8,
     )
