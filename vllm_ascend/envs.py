@@ -133,6 +133,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_RWKV7_DISABLE_TRITON": lambda: int(
         os.getenv("VLLM_ASCEND_RWKV7_DISABLE_TRITON", "0")
     ),
+    # RWKV7 fast launch path. 1 (default): resolve each hot prefill Triton
+    # kernel's CompiledKernel once and call its low-level launcher directly,
+    # skipping JITFunction.run's per-call specialization/cache work. 0: always
+    # use the generic Triton dispatch (A/B and triage escape hatch).
+    "VLLM_ASCEND_RWKV7_FAST_LAUNCH": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_FAST_LAUNCH", "1")
+    ),
     # RWKV7 group-norm implementation. 0 (default, auto): reference
     # mean/var/affine decomposition on 310P, where the fused group_norm
     # kernel leaves part of the output buffer unwritten; fused F.group_norm

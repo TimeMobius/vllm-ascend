@@ -20,11 +20,12 @@
 # ruff: noqa: E501
 # mypy: ignore-errors
 
-import torch
 from functools import lru_cache
 
+import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.ops.triton.fast_launch import fast_launch
 from vllm_ascend.ops.triton.triton_utils import (
     get_vectorcore_num,
     init_device_properties_triton,
@@ -354,26 +355,30 @@ def rwkv7_lnx_rkvres_xg(
         if tile_rows > 0 and total_rows % tile_rows == 0:
             init_device_properties_triton()
             grid = (min(total_rows // tile_rows, get_vectorcore_num()),)
-            rwkv7_lnx_rkvres_xg_2d_kernel[grid](
-                recurrent_output,
-                r,
-                k,
-                v,
-                r_k,
-                weight,
-                bias,
-                g,
-                out,
-                0,
-                total_rows,
-                num_heads,
-                head_dim,
-                eps,
-                HEAD_V=head_v_dim,
-                BLOCK_K=block_k,
-                ROWS=tile_rows,
-                NUM_ROWS=total_rows,
-                GATE_STRIDE=local_value_dim,
+            fast_launch(
+                rwkv7_lnx_rkvres_xg_2d_kernel,
+                grid,
+                (
+                    recurrent_output,
+                    r,
+                    k,
+                    v,
+                    r_k,
+                    weight,
+                    bias,
+                    g,
+                    out,
+                    0,
+                    total_rows,
+                    num_heads,
+                    head_dim,
+                    eps,
+                    head_v_dim,
+                    block_k,
+                    tile_rows,
+                    total_rows,
+                    local_value_dim,
+                ),
                 num_warps=4,
             )
             return out
@@ -383,25 +388,29 @@ def rwkv7_lnx_rkvres_xg(
     for row_start in range(0, total_rows, MAX_GRID_DIM):
         chunk_rows = min(MAX_GRID_DIM, total_rows - row_start)
         grid_rows = (chunk_rows + effective_rows - 1) // effective_rows
-        rwkv7_lnx_rkvres_xg_fwd_kernel[(grid_rows,)](
-            recurrent_output=recurrent_output,
-            r=r,
-            k=k,
-            v=v,
-            r_k=r_k,
-            weight=weight,
-            bias=bias,
-            g=g,
-            out=out,
-            row_start=row_start,
-            chunk_rows=chunk_rows,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            head_v_dim=head_v_dim,
-            eps=eps,
-            ROWS=effective_rows,
-            BLOCK_K=block_k,
-            BLOCK_V=block_v,
+        fast_launch(
+            rwkv7_lnx_rkvres_xg_fwd_kernel,
+            (grid_rows,),
+            (
+                recurrent_output,
+                r,
+                k,
+                v,
+                r_k,
+                weight,
+                bias,
+                g,
+                out,
+                row_start,
+                chunk_rows,
+                num_heads,
+                head_dim,
+                head_v_dim,
+                eps,
+                effective_rows,
+                block_k,
+                block_v,
+            ),
             num_warps=num_warps,
         )
     return out

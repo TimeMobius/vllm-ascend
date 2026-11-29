@@ -15,6 +15,7 @@
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.ops.triton.fast_launch import fast_launch
 from vllm_ascend.ops.triton.fla.rwkv7_kk_pre_token_head import (
     rwkv7_kk_pre_token_head_2d_kernel,
     select_token_head_tile,
@@ -208,19 +209,23 @@ def rwkv7_kk_pre(
     token_block = select_token_head_tile(num_tokens, num_heads, head_dim)
     if token_block is not None:
         grid_size = token_head_grid(num_tokens, num_heads, token_block)
-        rwkv7_kk_pre_token_head_2d_kernel[(grid_size,)](
-            k=k,
-            a=a,
-            k_k=k_k,
-            k_a=k_a,
-            k_out=k_out,
-            kk_out=kk_out,
-            num_tokens=num_tokens,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            eps=eps,
-            BLOCK_SIZE=block_size,
-            TOKEN_BLOCK=token_block,
+        fast_launch(
+            rwkv7_kk_pre_token_head_2d_kernel,
+            (grid_size,),
+            (
+                k,
+                a,
+                k_k,
+                k_a,
+                k_out,
+                kk_out,
+                num_tokens,
+                num_heads,
+                head_dim,
+                eps,
+                block_size,
+                token_block,
+            ),
             num_warps=num_warps,
         )
         return k_out, kk_out
@@ -228,18 +233,22 @@ def rwkv7_kk_pre(
     # Legacy path (uncalibrated shapes / T < 4): bound the physical launch
     # and process the logical rows with a grid-stride loop.
     grid_size = min(num_rows, get_vectorcore_num())
-    rwkv7_kk_pre_fwd_kernel[(grid_size,)](
-        k=k,
-        a=a,
-        k_k=k_k,
-        k_a=k_a,
-        k_out=k_out,
-        kk_out=kk_out,
-        num_rows=num_rows,
-        num_heads=num_heads,
-        head_dim=head_dim,
-        eps=eps,
-        BLOCK_SIZE=block_size,
+    fast_launch(
+        rwkv7_kk_pre_fwd_kernel,
+        (grid_size,),
+        (
+            k,
+            a,
+            k_k,
+            k_a,
+            k_out,
+            kk_out,
+            num_rows,
+            num_heads,
+            head_dim,
+            eps,
+            block_size,
+        ),
         num_warps=num_warps,
     )
 
