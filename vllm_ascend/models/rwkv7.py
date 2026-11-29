@@ -1143,7 +1143,6 @@ class RWKV7Attention(nn.Module):
         cached_shift_state: torch.Tensor | None,
         recurrent_state: torch.Tensor | None,
         v_first: torch.Tensor | None,
-        num_checkpoints: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         delta, final_shift_state = token_shift_with_cache_varlen(
             hidden_states, query_start_loc, cached_shift_state
@@ -1169,7 +1168,6 @@ class RWKV7Attention(nn.Module):
                 checkpoint_positions=checkpoint_positions,
                 checkpoint_offsets=checkpoint_offsets,
                 output_checkpoint_states=True,
-                num_checkpoints=num_checkpoints,
             )
         )
         assert final_recurrent_state is not None
@@ -1846,7 +1844,6 @@ class RWKV7Block(nn.Module, MambaBase):
         attn_shift_state: torch.Tensor,
         recurrent_state: torch.Tensor,
         ffn_shift_state: torch.Tensor,
-        num_checkpoints: int | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1875,7 +1872,6 @@ class RWKV7Block(nn.Module, MambaBase):
             attn_shift_state,
             recurrent_state,
             v_first,
-            num_checkpoints,
         )
         hidden_states = residual + attn_out
         ffn_input = self.ffn_norm(hidden_states)
@@ -2142,9 +2138,6 @@ class RWKV7Block(nn.Module, MambaBase):
                     checkpoint_offsets,
                     checkpoint_absolute_positions,
                     *states,
-                    num_checkpoints=getattr(
-                        attn_metadata, "prefill_checkpoint_rows", None
-                    ),
                 )
                 output_slice[prefill_token_offset:num_actual_tokens] = out
                 v_first_slice[prefill_token_offset:num_actual_tokens] = vf_out
