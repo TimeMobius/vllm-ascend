@@ -264,10 +264,13 @@ def _can_use_mix6_kernel(
     # hidden_states and delta must have same shape
     if hidden_states.shape != delta.shape:
         return False
-    # This used to fall back for batches below 4 because an extra launch cost
-    # more than the six addcmuls it replaces. Decode now replays a captured
-    # graph, where a node costs ~0.02 us, so the fused path wins at every batch
-    # size -- and it is what prefill already uses.
+    # Skip Triton kernel for small tensors (decode T=1) where
+    # kernel launch overhead dominates; use PyTorch reference instead.
+    # For T >= 4 the fused kernel starts to benefit from parallelism.
+    if hidden_states.ndim == 2 and hidden_states.shape[0] < 4:
+        return False
+    if hidden_states.ndim == 3 and hidden_states.shape[0] < 4:
+        return False
     return True
 
 
@@ -910,6 +913,72 @@ def _patch_recurrent_inputs():
     RWKV7Attention._ASCEND_PROJECTION_PATCHED = True
 
 
+def _patch_lora_forward():
+    """Route the four RWKV7 LoRA blocks through direct ``F.linear`` calls.
+
+    ``RWKV7LoRA.forward`` reaches its two linear stages through
+    ``nn.Sequential.__getitem__`` and runs the activation as an ``nn.Module``.
+    On this stack each of those is a separate dispatch: Sequential indexing
+    costs ~5 us, the activation module call ~25 us, and a vLLM ``Linear``
+    wrapper ~30-60 us on top of the GEMM itself.  Prefill is host-bound, so
+    caching the three submodules and going straight to ``F.linear`` removes
+    four (indexing + activation-call + two Linear wrappers) chains per layer,
+    i.e. ~128 dispatch layers per prefill step.
+
+    The fast path only engages for unquantized TP=1 modules, exactly like
+    ``_can_use_direct_linear`` does for the projections; anything else keeps
+    the upstream behaviour.
+    """
+    try:
+        rwkv7_module = importlib.import_module("vllm_ascend.models.rwkv7")
+        RWKV7LoRA = rwkv7_module.RWKV7LoRA
+    except ImportError:
+        return
+
+    if getattr(RWKV7LoRA, "_ASCEND_DIRECT_FORWARD", False):
+        return
+
+    _ACTIVATIONS = {
+        "Identity": None,
+        "Sigmoid": torch.sigmoid,
+        "Tanh": torch.tanh,
+        "ReLU": torch.relu,
+    }
+
+    original_forward = RWKV7LoRA.forward
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        state = getattr(self, "_ascend_lora_state", None)
+        if state is None:
+            first, second = self.lora[0], self.lora[2]
+            act = _ACTIVATIONS.get(type(self.lora[1]).__name__, "unsupported")
+            if (
+                act == "unsupported"
+                or not _can_use_direct_linear(first, x)
+                or not _can_use_direct_linear(second, x)
+            ):
+                state = False
+            else:
+                bias = None if getattr(second, "skip_bias_add", False) else second.bias
+                extra = second.bias if getattr(second, "skip_bias_add", False) else None
+                state = (first.weight, act, second.weight, bias, extra)
+            self._ascend_lora_state = state
+        if state is False:
+            return original_forward(self, x)
+
+        w_first, act, w_second, bias, extra = state
+        out = F.linear(x, w_first)
+        if act is not None:
+            out = act(out)
+        out = F.linear(out, w_second, bias)
+        if extra is not None:
+            out = out + extra
+        return out
+
+    RWKV7LoRA.forward = forward
+    RWKV7LoRA._ASCEND_DIRECT_FORWARD = True
+
+
 def _patch_prefill_entrypoints():
     """Tag prefill entrypoints so the projection can keep the hidden dtype.
 
@@ -1164,6 +1233,7 @@ def apply_patch():
     _patch_rwkv7_recurrent_scan_varlen()
     _patch_finalize_attention_output()
     _patch_recurrent_inputs()
+    _patch_lora_forward()
     _patch_prefill_entrypoints()
     _patch_linear_attention_metadata()
 
