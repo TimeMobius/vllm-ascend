@@ -38,13 +38,26 @@ _ENV_FLAG: Final = "VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH"
 _ENV_SIZES: Final = "VLLM_ASCEND_RWKV7_PREFILL_SIZES"
 _ENV_DEBUG: Final = "VLLM_ASCEND_RWKV7_PREFILL_DEBUG"  # registered in envs.py
 
-#: Token buckets captured for single-request prefill.  These are the *only*
-#: piecewise graphs captured once the block is inside the graph, because a
-#: prefill-shaped graph can only serve a single-request prefill.  A prompt
-#: replays the smallest bucket at or above its token count, so the stride keeps
-#: the wasted padding under 2x.  Every bucket costs one static-kernel
-#: compilation at startup (~35 s per bucket on 910B), so the list stays short.
-DEFAULT_PREFILL_SIZES: Final[tuple[int, ...]] = (64, 128, 256, 512, 1024, 2048, 4096, 8192)
+#: Token buckets captured for prefill.  A prefill batch replays the smallest
+#: bucket at or above its token count, so the stride keeps the wasted padding
+#: under 2x.  The list must reach `--max-num-batched-tokens`: a batch above the
+#: largest bucket has no graph at all and falls back to the eager block for the
+#: whole step, which at 128 concurrent prompts (~15k tokens in one step) cost
+#: 3.4 s of TTFT against 1.4 s when the batch replayed a graph.  Every bucket
+#: costs one static-kernel compilation at startup on a cold cache, so the list
+#: stays as short as the batched-token budget allows.
+DEFAULT_PREFILL_SIZES: Final[tuple[int, ...]] = (
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+)
 
 
 def enabled() -> bool:
