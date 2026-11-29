@@ -107,11 +107,15 @@ def debug(key: str, message: str, *args: object) -> None:
     init_logger("vllm_ascend.rwkv7_prefill").info(message, *args)
 
 
-#: Hard ceiling on the captured request-row width. The replay pays a per-row
-#: cost (state gather/scatter plus the per-request checkpoint export), which
-#: measured ~2x the eager step once a graph carried 128 rows; 64 rows keeps the
-#: wave replay ahead of the eager block, and wider batches keep the eager path.
-MAX_GRAPH_ROWS: Final[int] = int(os.getenv("VLLM_ASCEND_RWKV7_PREFILL_MAX_ROWS", "64"))
+#: Hard ceiling on the captured request-row width. A batch wider than this has
+#: no captured graph and falls back to the *eager* block for the whole step,
+#: decode rows included, which is far more expensive than replaying a wide
+#: graph: at 128 concurrent requests a 64-row cap cost 871 ms of TTFT and 21.7
+#: tok/s per request, against 207 ms and 32.0 tok/s with the cap raised to the
+#: engine's concurrency. Default it high enough that `rows_for_bucket`, which
+#: also takes `min(..., max_num_reqs)`, always covers the configured
+#: `max_num_seqs`; lower it only to shrink capture time on a small box.
+MAX_GRAPH_ROWS: Final[int] = int(os.getenv("VLLM_ASCEND_RWKV7_PREFILL_MAX_ROWS", "256"))
 
 
 def rows_for_bucket(bucket: int, max_num_reqs: int) -> int:
