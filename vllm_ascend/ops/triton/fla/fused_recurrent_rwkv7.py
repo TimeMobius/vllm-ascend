@@ -14,7 +14,6 @@
 # mypy: ignore-errors
 
 import torch
-
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.ops.triton.fla.fused_recurrent_rwkv7_ref import (
@@ -24,11 +23,7 @@ from vllm_ascend.ops.triton.fla.fused_recurrent_rwkv7_ref import (
 
 def _fused_recurrent_rwkv7_available() -> bool:
     """Check if triton-ascend is available and can run fused_recurrent_rwkv7."""
-    if not HAS_TRITON:
-        return False
-    if not torch.npu.is_available():
-        return False
-    return True
+    return HAS_TRITON and torch.npu.is_available()
 
 
 @triton.heuristics(
