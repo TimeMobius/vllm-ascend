@@ -157,6 +157,6 @@ def rwkv7_recurrent_epilogue_fused(
         V=V,
         FOLD_FROM_NS=fold_from_ns,
         eps=eps,
-        num_warps=4,
+        num_warps=8,
     )
     return out
