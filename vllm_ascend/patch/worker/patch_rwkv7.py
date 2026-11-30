@@ -40,6 +40,7 @@ import os
 
 import torch
 import torch.nn.functional as F
+from vllm.logger import init_logger
 
 from vllm_ascend import envs as envs_ascend
 from vllm_ascend import rwkv7_prefill_graph
@@ -56,6 +57,8 @@ PADDING_SLOT_ID = -1
 # Snapshot the resolved RWKV7 config once per process; the dispatch guards read
 # this snapshot instead of re-parsing environment variables on each call.
 _RWKV7_CONFIG = envs_ascend.resolve_rwkv7_config()
+
+logger = init_logger(__name__)
 
 # Lazy import to avoid hard dependency on Triton when not available
 _ascend_ops: object | None = None
@@ -1686,6 +1689,27 @@ def _can_use_fused_decode(
     return all(t.is_contiguous() for t in (local_r_k, local_w, local_b))
 
 
+def _decode_fallback_reason() -> str:
+    """Explain why the fused decode epilogue was not used (config-level only).
+
+    Per-batch shape/dtype guards can also reject a batch; that case reports the
+    generic tail so a one-off rejection does not look like a misconfiguration.
+    """
+    config = _RWKV7_CONFIG
+    if not _FUSED_DECODE_EPILOGUE:
+        return "VLLM_ASCEND_RWKV7_FUSED_DECODE_EPILOGUE=0"
+    if envs_ascend.VLLM_ASCEND_RWKV7_DISABLE_TRITON:
+        return "VLLM_ASCEND_RWKV7_DISABLE_TRITON is set"
+    if not config.operator_enabled("epilogue"):
+        return "epilogue operator forced to the reference implementation"
+    if not config.recurrent_enabled() or not config.recurrent_backend.uses_triton_t1:
+        return (
+            f"recurrent backend {config.recurrent_backend.value!r} does not use "
+            "the triton t1 kernels"
+        )
+    return "runtime shape/dtype guard rejected this batch"
+
+
 def _patch_decode_fused_epilogue():
     """Replace ``forward_decode_batch_with_cache`` with a fused-kernel version."""
     try:
@@ -1750,6 +1774,10 @@ def _patch_decode_fused_epilogue():
                 else:
                     output, _ = self.o_proj(fused_out)
         if output is None:
+            logger.warning_once(
+                "RWKV7 decode fell back from the fused epilogue: %s",
+                _decode_fallback_reason(),
+            )
             return original(
                 self,
                 hidden_states,

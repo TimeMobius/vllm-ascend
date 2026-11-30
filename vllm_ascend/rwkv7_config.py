@@ -64,13 +64,22 @@ _OPERATOR_KEYS: tuple[str, ...] = ("mix6", "kk_pre", "epilogue", "block_norms")
 _RECURRENT_KEY = "recurrent"
 
 # Presets expand to a default recurrent backend + default per-operator mode.
+#
+# ``auto`` resolves to the tuned t1-cache recurrent backend, not to the AscendC
+# alternative: the t1 kernels own their runtime guards and degrade to the
+# non-cache t1 entrypoint and then to the PyTorch reference path on their own,
+# so "guard-based" and "tuned" are the same choice here. Leaving ``auto`` on
+# ``RWKV7RecurrentBackend.AUTO`` used to disable the fused decode epilogue
+# entirely (``_can_use_fused_decode`` requires ``uses_triton_t1``) and silently
+# ran ~2x the device work -- most visibly at TP>1, where the untuned path made
+# decode look like it regressed with tensor parallelism.
 preset_recurrent_defaults: dict[str, str] = {
     "reference": "reference",
-    "auto": "auto",
+    "auto": "triton_t1_cache",
     "throughput": "triton_t1_cache",
 }
-# reference: all Triton operators disabled; auto: guard-based; throughput:
-# verified fused operators enabled.
+# reference: all Triton operators disabled; auto: guard-based (tuned kernels when
+# their guards pass); throughput: verified fused operators enabled.
 preset_operator_defaults: dict[str, dict[str, str]] = {
     "reference": {key: "reference" for key in _OPERATOR_KEYS},
     "auto": {key: "auto" for key in _OPERATOR_KEYS},
@@ -234,6 +243,21 @@ class ResolvedRWKV7Config:
 
     def observability_enabled(self) -> bool:
         return self.observability is RWKV7Observability.SUMMARY
+
+    def tuned_decode_enabled(self) -> bool:
+        """Whether decode policy allows the tuned Triton kernels to be reached.
+
+        The dispatch sites still re-check their per-step runtime guards; a
+        ``False`` here means decode cannot reach the fused kernels at all and
+        therefore runs the much heavier reference decomposition. Startup logs
+        use this to make a silent policy mix-up impossible to miss.
+        """
+        return (
+            self.recurrent_enabled()
+            and self.recurrent_backend.uses_triton_t1
+            and self.operator["epilogue"]
+            and self.operator["kk_pre"]
+        )
 
 
 def _parse_preset(raw: str | None) -> RWKV7Preset:

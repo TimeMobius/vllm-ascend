@@ -22,7 +22,9 @@ def clean_env(monkeypatch):
 def test_default_config():
     config = resolve_rwkv7_config()
     assert config.preset is RWKV7Preset.AUTO
-    assert config.recurrent_backend is RWKV7RecurrentBackend.AUTO
+    # ``auto`` resolves to the guard-based tuned backend: the t1 kernels carry
+    # their own runtime guards, so "auto" and "tuned" are the same choice.
+    assert config.recurrent_backend is RWKV7RecurrentBackend.TRITON_T1_CACHE
     assert config.operator == {
         "mix6": True,
         "kk_pre": True,
@@ -36,7 +38,7 @@ def test_default_config():
     ("preset", "recurrent", "expected_operator"),
     [
         ("reference", RWKV7RecurrentBackend.REFERENCE, False),
-        ("auto", RWKV7RecurrentBackend.AUTO, True),
+        ("auto", RWKV7RecurrentBackend.TRITON_T1_CACHE, True),
         ("throughput", RWKV7RecurrentBackend.TRITON_T1_CACHE, True),
     ],
 )
@@ -137,3 +139,12 @@ def test_invalid_observability_raises(monkeypatch, observ):
     monkeypatch.setenv(OBSERV, observ)
     with pytest.raises(ValueError, match=OBSERV):
         resolve_rwkv7_config()
+
+
+def test_tuned_decode_enabled_follows_recurrent_backend(monkeypatch):
+    assert resolve_rwkv7_config().tuned_decode_enabled() is True
+    monkeypatch.setenv(PRESET, "reference")
+    assert resolve_rwkv7_config().tuned_decode_enabled() is False
+    monkeypatch.setenv(PRESET, "throughput")
+    monkeypatch.setenv(RECURRENT, "ascendc")
+    assert resolve_rwkv7_config().tuned_decode_enabled() is False

@@ -17,8 +17,14 @@ def test_rwkv7_observability_defaults_to_off():
     assert envs.VLLM_ASCEND_RWKV7_OBSERVABILITY is envs.RWKV7Observability.OFF
 
 
-def test_rwkv7_recurrent_backend_defaults_to_auto():
-    assert envs.VLLM_ASCEND_RWKV7_RECURRENT_BACKEND is RWKV7RecurrentBackend.AUTO
+def test_rwkv7_recurrent_backend_defaults_to_tuned():
+    # The env accessor reports the *resolved* default, which is the guard-based
+    # tuned backend: the t1 kernels carry their own runtime guards and fall back
+    # to the reference path themselves.
+    assert (
+        envs.VLLM_ASCEND_RWKV7_RECURRENT_BACKEND
+        is RWKV7RecurrentBackend.TRITON_T1_CACHE
+    )
 
 
 def test_rwkv7_config_default_allows_all_operators():
@@ -29,14 +35,15 @@ def test_rwkv7_config_default_allows_all_operators():
         "epilogue": True,
         "block_norms": True,
     }
-    assert config.recurrent_backend is RWKV7RecurrentBackend.AUTO
+    # ``auto`` expands to the guard-based tuned backend (see rwkv7_config).
+    assert config.recurrent_backend is RWKV7RecurrentBackend.TRITON_T1_CACHE
 
 
 @pytest.mark.parametrize(
     ("preset", "recurrent", "operator"),
     [
         ("reference", RWKV7RecurrentBackend.REFERENCE, False),
-        ("auto", RWKV7RecurrentBackend.AUTO, True),
+        ("auto", RWKV7RecurrentBackend.TRITON_T1_CACHE, True),
         (
             "throughput",
             RWKV7RecurrentBackend.TRITON_T1_CACHE,

@@ -25,6 +25,7 @@ from vllm.distributed.parallel_state import (
     model_parallel_is_initialized,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -97,6 +98,38 @@ _RWKV7_TOKEN_SHIFT_FUSED = os.getenv(
 # Snapshot the RWKV7 configuration once per process so the dispatch hot paths
 # never re-resolve environment variables per decode step.
 _RWKV7_CONFIG = envs.resolve_rwkv7_config()
+
+logger = init_logger(__name__)
+
+
+def _log_decode_policy_once(attention: nn.Module) -> None:
+    """Print the resolved RWKV7 decode policy once per process.
+
+    The tuned and reference decode paths differ by ~2x in device time and by
+    which kernels appear in a profile, but nothing in the log used to say which
+    one was active: a launcher that forgot ``VLLM_ASCEND_RWKV7_PRESET`` silently
+    dropped to the reference decomposition. Log the resolved policy (and the
+    knob that changes it) at model load so that cannot happen silently again.
+    """
+    config = _RWKV7_CONFIG
+    tuned = config.tuned_decode_enabled()
+    logger.info_once(
+        "RWKV7 decode policy: preset=%s recurrent=%s epilogue=%s tp=%d "
+        "local_heads=%d fused_decode=%s",
+        config.preset.value,
+        config.recurrent_backend.value,
+        "triton" if config.operator_enabled("epilogue") else "reference",
+        attention.tp_size,
+        attention.local_num_heads,
+        "tuned" if tuned else "reference",
+    )
+    if not tuned:
+        logger.warning_once(
+            "RWKV7 decode is running the untuned reference path (~2x device "
+            "work); set VLLM_ASCEND_RWKV7_PRESET=throughput (or "
+            "VLLM_ASCEND_RWKV7_RECURRENT_BACKEND=triton_t1_cache) unless the "
+            "reference path is intentional."
+        )
 
 LOG_DECAY_SCALE = -0.6065306597126334
 RWKV7_RUNTIME_DTYPE = torch.float32
@@ -830,6 +863,7 @@ class RWKV7Attention(nn.Module):
         self.key_end = self.key_start + self.local_key_dim
         self.value_start = self.tp_rank * self.local_value_dim
         self.value_end = self.value_start + self.local_value_dim
+        _log_decode_policy_once(self)
 
         self.x_r = nn.Parameter(torch.zeros(1, 1, self.hidden_size))
         self.x_w = nn.Parameter(torch.zeros(1, 1, self.hidden_size))
