@@ -55,17 +55,13 @@ def _penalties_kernel(
     freq_penalty = tl.load(frequency_penalty_ptr + req_state_idx)
     pres_penalty = tl.load(presence_penalty_ptr + req_state_idx)
 
-    use_rep_penalty = rep_penalty != 1.0
-    use_freq_penalty = freq_penalty != 0.0
-    use_pres_penalty = pres_penalty != 0.0
-
-    # NPU doesn't support chained 'or' operations like 'A or B or C'
-    use_penalty = use_rep_penalty or use_freq_penalty
-    use_penalty = use_penalty or use_pres_penalty
-    if not use_penalty:
-        # Early return to avoid loading logits.
-        return
-
+    # Do not branch on the per-request penalty values here: a data-dependent
+    # early return makes the Triton-Ascend backend fall back to a scalar,
+    # non-vectorized schedule for the whole kernel (measured 535us vs 113us per
+    # step at B=128, vocab=65536, vs a 72us copy of the same logits).  The
+    # sampler already skips the launch entirely when no request uses penalties,
+    # and for a request with neutral values the arithmetic below is an exact
+    # no-op (scale 1.0, zero count / presence), so the branch is not needed.
     vocab_program_idx = tl.program_id(1)
     for vocab_block_idx in tl.range(
         vocab_program_idx,
@@ -95,24 +91,25 @@ def _penalties_kernel(
             output_bin_counts = output_bin_counts + token_match.to(tl.int32)
         output_bin_mask = output_bin_counts != 0
 
-        # Apply repetition penalties.
-        if use_rep_penalty:
-            packed_block = vocab_block_idx * BLOCK_SIZE // 32 + tl.arange(0, BLOCK_SIZE // 32)
-            packed_mask = tl.load(
-                prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + packed_block,
-                mask=packed_block < tl.cdiv(vocab_size, 32),
-                other=0,
-            )
-            bit_masks = 1 << tl.arange(0, 32)
-            bit_masks_expanded = bit_masks[None, :]
-            packed_expanded = packed_mask[:, None]
-            bits_matrix = (packed_expanded & bit_masks_expanded) != 0
-            prompt_bin_mask = bits_matrix.reshape(BLOCK_SIZE)
+        # Apply repetition penalties.  Unconditional on purpose: see the note
+        # above.  With rep_penalty == 1.0 the produced scale is exactly 1.0, so
+        # a request that disables the penalty still sees a bit-exact no-op.
+        packed_block = vocab_block_idx * BLOCK_SIZE // 32 + tl.arange(0, BLOCK_SIZE // 32)
+        packed_mask = tl.load(
+            prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + packed_block,
+            mask=packed_block < tl.cdiv(vocab_size, 32),
+            other=0,
+        )
+        bit_masks = 1 << tl.arange(0, 32)
+        bit_masks_expanded = bit_masks[None, :]
+        packed_expanded = packed_mask[:, None]
+        bits_matrix = (packed_expanded & bit_masks_expanded) != 0
+        prompt_bin_mask = bits_matrix.reshape(BLOCK_SIZE)
 
-            # If token appears in prompt or output, apply, otherwise use 1.0 for no-op.
-            scale = tl.where(prompt_bin_mask | output_bin_mask, rep_penalty, 1.0)
-            # If logits are positive, divide by penalty, otherwise multiply by penalty.
-            logits *= tl.where(logits > 0, 1.0 / scale, scale)
+        # If token appears in prompt or output, apply, otherwise use 1.0 for no-op.
+        scale = tl.where(prompt_bin_mask | output_bin_mask, rep_penalty, 1.0)
+        # If logits are positive, divide by penalty, otherwise multiply by penalty.
+        logits *= tl.where(logits > 0, 1.0 / scale, scale)
 
         # Apply frequency penalties.
         logits -= freq_penalty * output_bin_counts
