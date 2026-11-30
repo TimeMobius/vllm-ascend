@@ -4,5 +4,7 @@ entries:
     text: Improved RWKV7 time to first token on Ascend by capturing prefill (including mixed decode and prefill steps) in ACL graphs and lowering the JIT launch overhead of the prefill Triton kernels. A single-request prefill dropped from about 220 ms to about 37 ms on 910B.
   - category: performance
     text: Improved RWKV7 decode throughput on Ascend by fusing the per-layer elementwise chain (gates, casts, squared ReLU, layer norm with residual, token-shift delta) into NPU kernels and enabling the direct linear dispatch. Decode launches per step fell by roughly one third.
+  - category: performance
+    text: Reduced RWKV7 prefill cost on Ascend by capturing ACL graphs on a 1.5x token-bucket ladder instead of a powers-of-two ladder, so a batch no longer replays a graph roughly 1.5x its real length. Cold prefill fell from 0.147 to 0.125 ms per token and time to first token at 16-128 concurrent prompts improved by 15-27%.
   - category: config
     text: Added RWKV7 prefill graph switches VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH, VLLM_ASCEND_RWKV7_PREFILL_SIZES, VLLM_ASCEND_RWKV7_PREFILL_MAX_ROWS and VLLM_ASCEND_RWKV7_PREFILL_DEBUG, and the VLLM_ASCEND_RWKV7_FAST_LAUNCH kill switch.
