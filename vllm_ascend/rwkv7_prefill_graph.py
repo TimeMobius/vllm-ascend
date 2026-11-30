@@ -39,8 +39,12 @@ _ENV_SIZES: Final = "VLLM_ASCEND_RWKV7_PREFILL_SIZES"
 _ENV_DEBUG: Final = "VLLM_ASCEND_RWKV7_PREFILL_DEBUG"  # registered in envs.py
 
 #: Token buckets captured for prefill.  A prefill batch replays the smallest
-#: bucket at or above its token count, so the stride keeps the wasted padding
-#: under 2x.  The list must reach `--max-num-batched-tokens`: a batch above the
+#: bucket at or above its token count, and the captured graph carries the bucket's
+#: token width, so every token of padding is full device work: a powers-of-two
+#: ladder made the average batch replay ~1.5x its real length (128 concurrent
+#: prompts are ~10.9k tokens and replayed the 16k bucket).  A 1.5x ladder keeps
+#: the padding under 1.5x, i.e. ~25% less prefill time per level, at the cost of
+#: one extra graph capture per rung.  The list must reach `--max-num-batched-tokens`: a batch above the
 #: largest bucket has no graph at all and falls back to the eager block for the
 #: whole step, which at 128 concurrent prompts (~15k tokens in one step) cost
 #: 3.4 s of TTFT against 1.4 s when the batch replayed a graph.  Every bucket
@@ -48,14 +52,23 @@ _ENV_DEBUG: Final = "VLLM_ASCEND_RWKV7_PREFILL_DEBUG"  # registered in envs.py
 #: stays as short as the batched-token budget allows.
 DEFAULT_PREFILL_SIZES: Final[tuple[int, ...]] = (
     64,
+    96,
     128,
+    192,
     256,
+    384,
     512,
+    768,
     1024,
+    1536,
     2048,
+    3072,
     4096,
+    6144,
     8192,
+    12288,
     16384,
+    24576,
     32768,
 )
 
