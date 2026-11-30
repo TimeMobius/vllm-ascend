@@ -8,18 +8,28 @@ cast and an ``index_put_``), i.e. roughly eight kernel launches per layer per
 prefill step -- twice per block because both the attention and the FFN shift
 run it. Host-side profiling attributes ~15% of prefill host time to it.
 
-This module computes the same two results in one launch:
+The shift itself is ``delta[t] = x[t-1] - x[t]`` for a continuation token and
+``delta[start_r] = cached[r] - x[start_r]`` for the first token of request
+``r``, plus ``final_state[r] = x[end_r - 1]``, the row each request's shift
+cache holds after the step.
 
-* ``delta[t] = x[t-1] - x[t]`` for a continuation token, and
-  ``delta[start_r] = cached[r] - x[start_r]`` for the first token of request
-  ``r`` (a sequence boundary), and
-* ``final_state[r] = x[end_r - 1]``, the row each request's shift cache must
-  hold after the step.
+An earlier single-launch version derived the request boundary of *every* token
+by searching ``query_start_loc`` inside each program (two masked 128-lane
+loads and four 128-lane reductions per program, i.e. per (token, feature
+tile)). That search, not the data movement, dominated the kernel: at 4000
+tokens x 2560 features it measured ~1.2 ms per call against a ~40 us
+bandwidth bound. The shift is therefore split by shape instead of searching:
 
-The kernel derives both kinds of boundary from ``query_start_loc`` directly, so
-the wrapper no longer materialises position-to-request maps with two
-``torch.full`` + two scatter launches per layer (those maps cost more host time
-than the kernel itself). The wrapper falls back to the reference implementation
+* :func:`_token_shift_bulk_kernel` is a flat elementwise pass that writes
+  ``delta[1:]`` with one load pair and one store per element -- fully
+  bandwidth bound, no request bookkeeping; and
+* :func:`_token_shift_boundary_kernel` rewrites the ``num_reqs`` request-start
+  rows with the cached row and emits ``final_state`` -- one program per
+  (request, feature tile), so its cost scales with the request count, not with
+  the token count.
+
+Both launches stay inside the captured prefill graph, so the extra launch is
+device-side only. The wrapper falls back to the reference implementation
 whenever a precondition does not hold, so behaviour never regresses.
 """
 
@@ -30,11 +40,14 @@ from vllm_ascend.ops.triton.fast_launch import fast_launch
 
 __all__ = ["token_shift_varlen_fused", "can_use_token_shift_varlen"]
 
-_BLOCK_D: int = 2048
+#: Elements per program in the bulk pass: eight 512-element vector lanes.
+_BULK_BLOCK: int = 4096
+#: Feature-tile width of the per-request boundary pass.
+_BOUNDARY_BLOCK: int = 8192
 # Upper bound on the requests one launch can map. ``max_num_seqs`` defaults to
-# 128; larger batches keep the reference implementation instead of paying a
-# grid-wide search per program.
-_MAX_REQS: int = 128
+# 128; a batch above this keeps the reference implementation instead of paying
+# one boundary program per request.
+_MAX_REQS: int = 1024
 
 
 def can_use_token_shift_varlen(
@@ -66,71 +79,58 @@ def can_use_token_shift_varlen(
     return query_start_loc.dtype in (torch.int32, torch.int64)
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
-def _token_shift_varlen_kernel(
+@triton.jit
+def _token_shift_bulk_kernel(
+    x_ptr,
+    delta_ptr,
+    n_elem,
+    dim,
+    BLOCK: tl.constexpr,
+):
+    """``delta[t] = x[t-1] - x[t]`` for every element of rows ``1..T-1``.
+
+    ``n_elem`` counts the elements of those rows, so the flat index ``i`` maps
+    to token row ``i // dim + 1``; both source rows sit ``dim`` elements apart,
+    which keeps the pass free of any index arithmetic beyond the offset.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elem
+    dst = offs + dim
+    cur = tl.load(x_ptr + dst, mask=mask, other=0.0)
+    prev = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    tl.store(delta_ptr + dst, prev - cur, mask=mask)
+
+
+@triton.jit
+def _token_shift_boundary_kernel(
     x_ptr,
     delta_ptr,
     cache_ptr,
     qsl_ptr,
     final_ptr,
     dim,
-    num_reqs,
-    BLOCK_D: tl.constexpr,
-    MAX_REQS: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    """One program per (token, feature tile)."""
-    t = tl.program_id(0)
-    d_block = tl.program_id(1)
-    d_offsets = d_block * BLOCK_D + tl.arange(0, BLOCK_D)
-    d_mask = d_offsets < dim
-
-    # ``query_start_loc`` holds the first token of every request; a request's
-    # last token is one before the next start. Compare this program's token
-    # against both boundaries instead of materialising position maps on the
-    # host (two ``torch.full`` + two scatter launches per shift).
-    r_offsets = tl.arange(0, MAX_REQS)
-    r_mask = r_offsets < num_reqs
-    starts = tl.load(qsl_ptr + r_offsets, mask=r_mask, other=-1)
-    ends = tl.load(qsl_ptr + r_offsets + 1, mask=r_mask, other=0) - 1
+    """One program per (request, feature tile): rewrite a request-start row."""
+    r = tl.program_id(0)
+    d = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    d_mask = d < dim
+    start = tl.load(qsl_ptr + r)
+    end = tl.load(qsl_ptr + r + 1) - 1
     # An empty request (a padding row of a captured graph) starts where the
-    # next one starts and "ends" one token before it, so it would claim both a
-    # boundary it does not own and, for the trailing rows, sum several request
-    # ids into an out-of-range row index.
-    non_empty = ends >= starts
-    is_first = (starts == t) & non_empty
-    is_last = (ends == t) & non_empty
-    first_req = tl.sum(tl.where(is_first, r_offsets, 0))
-    last_req = tl.sum(tl.where(is_last, r_offsets, 0))
-    has_first = tl.sum(is_first.to(tl.int32)) > 0
-    has_last = tl.sum(is_last.to(tl.int32)) > 0
-
-    row = x_ptr + t.to(tl.int64) * dim + d_offsets
-    cur = tl.load(row, mask=d_mask, other=0.0)
-
-    has_prev = t > 0
-    prev = tl.load(
-        x_ptr + (t.to(tl.int64) - 1) * dim + d_offsets,
-        mask=d_mask & has_prev,
-        other=0.0,
-    )
-    cache_row = tl.load(
-        cache_ptr + first_req.to(tl.int64) * dim + d_offsets,
-        mask=d_mask & has_first,
-        other=0.0,
-    )
-    base = tl.where(has_first, cache_row, prev)
-    base = tl.where(has_first | has_prev, base, 0.0)
+    # next one starts and "ends" one token before it, so it must not claim the
+    # row: that row belongs to the next request.
+    live = end >= start
+    start_row = start.to(tl.int64) * dim + d
+    cur = tl.load(x_ptr + start_row, mask=d_mask, other=0.0)
+    cached = tl.load(cache_ptr + r.to(tl.int64) * dim + d, mask=d_mask, other=0.0)
     # The reference rounds the cached row to the activation dtype before
     # subtracting (``cached_state.to(hidden.dtype) - hidden[0]``); doing the
     # subtraction in fp32 and rounding once afterwards differs by an ulp.
-    base = base.to(cur.dtype)
-    tl.store(delta_ptr + t.to(tl.int64) * dim + d_offsets, base - cur, mask=d_mask)
-
-    tl.store(
-        final_ptr + last_req.to(tl.int64) * dim + d_offsets,
-        cur,
-        mask=d_mask & has_last,
-    )
+    tl.store(delta_ptr + start_row, cached.to(cur.dtype) - cur, mask=d_mask & live)
+    last = tl.load(x_ptr + end.to(tl.int64) * dim + d, mask=d_mask, other=0.0)
+    tl.store(final_ptr + r.to(tl.int64) * dim + d, last, mask=d_mask & live)
 
 
 def token_shift_varlen_fused(
@@ -144,10 +144,19 @@ def token_shift_varlen_fused(
 
     delta = torch.empty_like(hidden_states)
     final_state = torch.empty_like(cached_state)
-    grid = (hidden_states.shape[0], triton.cdiv(D, _BLOCK_D))
+    n_elem = (hidden_states.shape[0] - 1) * D
+    if n_elem > 0:
+        # The bulk pass covers every token but the first; a request start is
+        # rewritten by the boundary pass afterwards (same stream, so ordered).
+        fast_launch(
+            _token_shift_bulk_kernel,
+            (triton.cdiv(n_elem, _BULK_BLOCK),),
+            (hidden_states, delta, n_elem, D, _BULK_BLOCK),
+            num_warps=8,
+        )
     fast_launch(
-        _token_shift_varlen_kernel,
-        grid,
+        _token_shift_boundary_kernel,
+        (num_reqs, triton.cdiv(D, _BOUNDARY_BLOCK)),
         (
             hidden_states,
             delta,
@@ -155,10 +164,8 @@ def token_shift_varlen_fused(
             query_start_loc,
             final_state,
             D,
-            num_reqs,
-            _BLOCK_D,
-            _MAX_REQS,
+            _BOUNDARY_BLOCK,
         ),
-        num_warps=4,
+        num_warps=8,
     )
     return delta, final_state
