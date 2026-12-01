@@ -187,8 +187,17 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_ENABLE_MAMBA_FINE_GRAINED_PREFIX_CACHE": lambda: _strict_binary_env(
         "VLLM_ASCEND_ENABLE_MAMBA_FINE_GRAINED_PREFIX_CACHE"
     ),
-    # Capture a whole single-request prefill as one ACL graph. 1 (default):
-    # ``vllm::rwkv7_block_forward`` stops being a piecewise splitting op and a
+    # How an align-mode RWKV7 cold prompt is prefilled. 0 (default): the
+    # scheduler splits the prompt at the reusable Mamba block boundary, so a
+    # prefix-cache hit reproduces a cold pass bit for bit; the prompt's last (at
+    # most one block wide) chunk becomes a second prefill forward. 1: the
+    # pre-fix behaviour -- advertise an internal prefill checkpoint and keep the
+    # prompt in a single forward (cheaper cold prefill, but a cache hit then
+    # drifts from a cold pass at the bf16-logit ULP level). Valid values: 0 or 1.
+    "VLLM_ASCEND_RWKV7_INTERNAL_PREFILL_CHECKPOINT": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_INTERNAL_PREFILL_CHECKPOINT", "0")
+    ),
+    # Capture a whole single-request prefill as one ACL graph. 1 (default):    # ``vllm::rwkv7_block_forward`` stops being a piecewise splitting op and a
     # single-request prefill replays a graph captured from a prefill-shaped
     # dummy; multi-request prefill keeps the eager block. 0: the historical
     # behaviour, where the block is an eager piecewise boundary. See

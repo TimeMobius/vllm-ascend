@@ -4,6 +4,7 @@
 
 import os
 import re
+from dataclasses import replace
 from collections.abc import Iterable
 from itertools import islice
 from math import log2
@@ -1561,6 +1562,23 @@ class RWKV7Block(nn.Module, MambaBase):
         # tail in a chunk of the same width as the hit does -- and the hit
         # reproduces the cold result bit for bit. The split costs one extra
         # forward for the prompt's last (at most one block wide) chunk.
+        #
+        # ``VLLM_ASCEND_RWKV7_INTERNAL_PREFILL_CHECKPOINT=1`` restores the
+        # single-forward cold prefill when that extra forward is not affordable;
+        # a cache hit is then no longer bit-identical to a cold pass.
+        if (
+            envs.VLLM_ASCEND_RWKV7_INTERNAL_PREFILL_CHECKPOINT
+            and self.cache_config is not None
+            and self.cache_config.enable_prefix_caching
+            and self.cache_config.mamba_cache_mode == "align"
+        ):
+            mamba_block_size = self.cache_config.mamba_block_size
+            assert mamba_block_size is not None
+            return replace(
+                spec,
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=mamba_block_size,
+            )
         return spec
 
     def _run_sequence(
