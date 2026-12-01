@@ -1084,15 +1084,24 @@ def _patch_recurrent_inputs():
         local_k_a_2d = _k_a_fp32  # [H, K]
 
         if _can_use_kk_pre_kernel(k, local_k_k_2d, a, local_k_a_2d):
-            if (
+            fuse_prefill = (
                 bf16_prefill
                 and getattr(self, "_ascend_kk_fused_scope", False)
                 and _can_use_kk_recurrent_kernel(k, a, v, local_k_k_2d, local_k_a_2d)
-            ):
-                # Fused prefill: the recurrent scan normalises the raw key
-                # in-register and materialises k_adj as a side output, so the
-                # standalone launch and its fp32 round trip disappear.  A None
-                # kk is the marker the prefill entrypoints dispatch on.
+            )
+            # The decode fused kernel (F1) folds the same normalisation into its
+            # own registers; its entrypoint raises this scope flag for the one
+            # projection call it owns.
+            fuse_decode = (
+                not bf16_prefill
+                and getattr(self, "_ascend_decode_kk_fused_scope", False)
+                and _can_use_kk_pre_folded_decode(k, a, v, local_k_k_2d, local_k_a_2d)
+            )
+            if fuse_prefill or fuse_decode:
+                # The consuming kernel normalises the raw key in-register and
+                # materialises k_adj itself, so the standalone launch and its
+                # fp32 round trip disappear.  A None kk is the marker the
+                # entrypoints dispatch on.
                 kk = None
                 dispatch_hit(DispatchKind.KK_PRE)
             else:
@@ -1982,6 +1991,12 @@ _FUSED_DECODE_EPILOGUE = (
     os.environ.get("VLLM_ASCEND_RWKV7_FUSED_DECODE_EPILOGUE", "1") != "0"
 )
 _FUSED_DECODE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+#: The fused decode kernel can also fold ``rwkv7_kk_pre`` in-register (F1).
+#: Flipped off if the kernel module is unavailable, and gated per batch by
+#: ``_can_use_fused_decode_kk``.
+_FUSED_DECODE_KK_PRE = os.environ.get(
+    "VLLM_ASCEND_RWKV7_FUSED_DECODE_KK_PRE", "1"
+) != "0"
 
 
 def _cached_epilogue_params(self):
@@ -2015,6 +2030,109 @@ def _cached_epilogue_params(self):
         )
         self._ascend_gnorm_b_fp32 = local_b
     return local_r_k, local_w, local_b
+
+
+def _can_use_kk_pre_folded_decode(
+    k: torch.Tensor,
+    a: torch.Tensor,
+    v: torch.Tensor,
+    k_k: torch.Tensor,
+    k_a: torch.Tensor,
+) -> bool:
+    """Whether the decode projection may leave ``kk``/``k_adj`` unmaterialised.
+
+    The fused decode kernel folds ``rwkv7_kk_pre`` in-register (same loads, same
+    fp32 expressions, same 64-lane reduction).  This checks only the static
+    geometry -- the dispatch decision for the batch is
+    ``_can_use_fused_decode_kk`` once the projection has run.
+    """
+    if not _FUSED_DECODE_EPILOGUE or not _FUSED_DECODE_KK_PRE:
+        return False
+    if (
+        envs_ascend.VLLM_ASCEND_RWKV7_DISABLE_TRITON
+        or not _RWKV7_CONFIG.operator_enabled("kk_pre")
+        or not _RWKV7_CONFIG.operator_enabled("epilogue")
+        or not _RWKV7_CONFIG.recurrent_enabled()
+        or not _RWKV7_CONFIG.recurrent_backend.uses_triton_t1
+    ):
+        return False
+    if not _is_npu_available() or k.device.type != "npu" or k.numel() == 0:
+        return False
+    if k.ndim != 3 or k.shape != a.shape:
+        return False
+    if v.ndim != 3 or v.dtype != torch.float32:
+        return False
+    if v.shape[0] != k.shape[0] or v.shape[1] != k.shape[1]:
+        return False
+    if k.shape[2] != 64 or v.shape[2] != 64:
+        return False
+    if k_k.ndim != 2 or k_k.shape != k.shape[1:] or k_k.shape != k_a.shape:
+        return False
+    if k.dtype not in (torch.bfloat16, torch.float32) or a.dtype not in (
+        torch.bfloat16,
+        torch.float32,
+    ):
+        return False
+    return all(t.is_contiguous() for t in (k, a, v, k_k, k_a))
+
+
+def _can_use_fused_decode_kk(
+    self,
+    recurrent_cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    w: torch.Tensor,
+    a: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    r: torch.Tensor,
+    g: torch.Tensor,
+) -> bool:
+    """Guard for the fused decode kernel fed the raw key (F1 path)."""
+    if not _FUSED_DECODE_EPILOGUE or not _FUSED_DECODE_KK_PRE:
+        return False
+    if (
+        envs_ascend.VLLM_ASCEND_RWKV7_DISABLE_TRITON
+        or not _RWKV7_CONFIG.operator_enabled("kk_pre")
+        or not _RWKV7_CONFIG.operator_enabled("epilogue")
+        or not _RWKV7_CONFIG.recurrent_enabled()
+        or not _RWKV7_CONFIG.recurrent_backend.uses_triton_t1
+    ):
+        return False
+    if not _is_npu_available() or recurrent_cache.device.type != "npu":
+        return False
+    if recurrent_cache.ndim != 4 or recurrent_cache.dtype != torch.float32:
+        return False
+    _, H, D, V = recurrent_cache.shape
+    if D != 64 or V != 64:
+        return False
+    B = slot_ids.shape[0]
+    if slot_ids.dtype != torch.long or not slot_ids.is_contiguous():
+        return False
+    for t in (w, a, v, r):
+        if t.dtype != torch.float32 or not t.is_contiguous():
+            return False
+    if k.dtype not in (torch.bfloat16, torch.float32) or not k.is_contiguous():
+        return False
+    if (
+        w.shape != (B, H, D)
+        or a.shape != (B, H, D)
+        or k.shape != (B, H, D)
+        or r.shape != (B, H, D)
+        or v.shape != (B, H, V)
+    ):
+        return False
+    if g.dtype not in _FUSED_DECODE_DTYPES or not g.is_contiguous():
+        return False
+    if g.shape != (B, H * V):
+        return False
+    local_r_k, local_w, local_b = _cached_epilogue_params(self)
+    if (
+        local_r_k.shape != (H, D)
+        or local_w.shape != (H * V,)
+        or local_b.shape != (H * V,)
+    ):
+        return False
+    return all(t.is_contiguous() for t in (local_r_k, local_w, local_b))
 
 
 def _can_use_fused_decode(
@@ -2144,13 +2262,61 @@ def _patch_decode_fused_epilogue():
                 )
             else:
                 delta = shift_delta(cached_shift_state, hidden_states)
-        r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
-            hidden_states, delta, v_first
-        )
+        # The fused path below normalises the raw key in-register, so the
+        # projection must not materialise k_adj/kk for this one call. Any
+        # fallback re-runs the projection with the flag cleared.
+        previous_scope = getattr(self, "_ascend_decode_kk_fused_scope", False)
+        self._ascend_decode_kk_fused_scope = True
+        try:
+            r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
+                hidden_states, delta, v_first
+            )
+        finally:
+            self._ascend_decode_kk_fused_scope = previous_scope
         output = None
-        if rwkv7_recurrent_cache_rows_dense(
-            recurrent_cache
-        ) and _can_use_fused_decode(
+        dense_rows = rwkv7_recurrent_cache_rows_dense(recurrent_cache)
+        if (
+            dense_rows
+            and kk is None
+            and _can_use_fused_decode_kk(
+                self, recurrent_cache, slot_ids, w, a, k, v, r, g
+            )
+        ):
+            from vllm_ascend.ops.triton.fla.rwkv7_recurrent_epilogue_fused import (
+                rwkv7_recurrent_epilogue_kk_fused,
+            )
+
+            try:
+                local_r_k, local_w, local_b = _cached_epilogue_params(self)
+                fused_out = rwkv7_recurrent_epilogue_kk_fused(
+                    recurrent_cache,
+                    slot_ids,
+                    w,
+                    a,
+                    k,
+                    v,
+                    r,
+                    self._ascend_k_k_fp32,
+                    self._ascend_k_a_fp32,
+                    local_r_k,
+                    local_w,
+                    local_b,
+                    g,
+                    self.g_norm.eps,
+                    hidden_states.dtype,
+                    False,
+                    has_initial_state,
+                )
+            except Exception:
+                dispatch_fallback(DispatchKind.EPILOGUE, "fused_kernel_exception")
+                fused_out = None
+            if fused_out is not None:
+                dispatch_hit(DispatchKind.EPILOGUE)
+                if _can_use_direct_linear(self.o_proj, fused_out):
+                    output = _direct_linear(self.o_proj, fused_out)
+                else:
+                    output, _ = self.o_proj(fused_out)
+        elif kk is not None and dense_rows and _can_use_fused_decode(
             self, recurrent_cache, slot_ids, w, kk, a, k, v, r, g
         ):
             from vllm_ascend.ops.triton.fla.rwkv7_recurrent_epilogue_fused import (
@@ -2191,6 +2357,21 @@ def _patch_decode_fused_epilogue():
                 "RWKV7 decode fell back from the fused epilogue: %s",
                 _decode_fallback_reason(),
             )
+            if cached_shift_state is None and shift_cache is not None:
+                # Cache-direct mode never gathers the shift rows, so the eager
+                # fallback would be handed None. Rebuild exactly what the caller
+                # skipped: row gather by slot, honouring the zero-state rule for
+                # a request's first step.
+                from vllm_ascend.ops.triton.mamba.state_index import (
+                    gather_ssm_states_pair,
+                )
+
+                init = has_initial_state
+                if init is None:
+                    init = slot_ids.new_ones(slot_ids.shape, dtype=torch.bool)
+                cached_shift_state, _ = gather_ssm_states_pair(
+                    shift_cache[0], shift_cache[2], slot_ids, init
+                )
             return original(
                 self,
                 hidden_states,
