@@ -38,7 +38,10 @@ _ENV_FLAG: Final = "VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH"
 _ENV_SIZES: Final = "VLLM_ASCEND_RWKV7_PREFILL_SIZES"
 _ENV_DEBUG: Final = "VLLM_ASCEND_RWKV7_PREFILL_DEBUG"  # registered in envs.py
 
-#: Token buckets captured for prefill.  A prefill batch replays the smallest
+#: Token buckets captured for prefill.  The 16/32 rungs matter because an
+#: align-mode cold prefill is split at the reusable boundary, so its tail chunk is
+#: at most one 16-token block; without a rung that small the tail replays a
+#: 64-token bucket and pays 4x the padding on every prefill step.  A prefill batch replays the smallest
 #: bucket at or above its token count, and the captured graph carries the bucket's
 #: token width, so every token of padding is full device work: a powers-of-two
 #: ladder made the average batch replay ~1.5x its real length (128 concurrent
@@ -51,6 +54,8 @@ _ENV_DEBUG: Final = "VLLM_ASCEND_RWKV7_PREFILL_DEBUG"  # registered in envs.py
 #: costs one static-kernel compilation at startup on a cold cache, so the list
 #: stays as short as the batched-token budget allows.
 DEFAULT_PREFILL_SIZES: Final[tuple[int, ...]] = (
+    16,
+    32,
     64,
     128,
     192,
