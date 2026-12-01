@@ -132,7 +132,30 @@ def _log_decode_policy_once(attention: nn.Module) -> None:
         )
 
 LOG_DECAY_SCALE = -0.6065306597126334
-RWKV7_RUNTIME_DTYPE = torch.float32
+
+
+def _resolve_runtime_state_dtype() -> torch.dtype:
+    """State dtype for the three RWKV7 mamba states.
+
+    fp32 (default) is the upstream-exact layout. bf16 is an opt-in bandwidth
+    experiment: the recurrent state is read and written on every decode step
+    (5.37 GB/step at B=128), so halving the element size halves that traffic.
+    The kernels accumulate in fp32 either way; only the stored row is rounded.
+    """
+    choice = str(envs.VLLM_ASCEND_RWKV7_STATE_DTYPE).strip().lower()
+    if choice in ("", "fp32", "float32"):
+        return torch.float32
+    if choice in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if choice in ("fp16", "float16"):
+        return torch.float16
+    raise ValueError(
+        "VLLM_ASCEND_RWKV7_STATE_DTYPE must be one of fp32/bf16/fp16, "
+        f"got {choice!r}"
+    )
+
+
+RWKV7_RUNTIME_DTYPE = _resolve_runtime_state_dtype()
 # Experimental RWKV7 integrations retained for validation. Breakable cudagraph
 # capture crashes deep in setup, so validation rejects it early with a clear
 # NotImplementedError instead of failing mid-capture.
@@ -2119,7 +2142,7 @@ class RWKV7Block(nn.Module, MambaBase):
                 _RWKV7_CONFIG.recurrent_backend.uses_persistent_cache
                 and _RWKV7_CONFIG.recurrent_enabled()
                 and not cache_all
-                and self.kv_cache[1].dtype == torch.float32
+                and self.kv_cache[1].dtype == RWKV7_RUNTIME_DTYPE
                 and self.kv_cache[1].ndim == 4
                 and self.kv_cache[1].stride(1) == self.kv_cache[1].shape[2] * self.kv_cache[1].shape[3]
                 and self.kv_cache[1].stride(2) == self.kv_cache[1].shape[3]

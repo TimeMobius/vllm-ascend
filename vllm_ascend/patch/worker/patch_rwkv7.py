@@ -2041,7 +2041,12 @@ def _can_use_fused_decode(
         return False
     if not _is_npu_available() or recurrent_cache.device.type != "npu":
         return False
-    if recurrent_cache.ndim != 4 or recurrent_cache.dtype != torch.float32:
+    if recurrent_cache.ndim != 4 or recurrent_cache.dtype not in (
+        torch.float32,
+        torch.bfloat16,
+    ):
+        # bf16 is only reachable through VLLM_ASCEND_RWKV7_STATE_DTYPE=bf16;
+        # the kernel accumulates in fp32 and rounds only the stored row.
         return False
     _, H, D, V = recurrent_cache.shape
     if D != 64 or V != 64:

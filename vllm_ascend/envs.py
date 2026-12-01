@@ -155,6 +155,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # elsewhere. 1: force the reference decomposition. 2: force the fused
     # F.group_norm kernel.
     "VLLM_ASCEND_RWKV7_GNORM_MANUAL": lambda: int(os.getenv("VLLM_ASCEND_RWKV7_GNORM_MANUAL", "0")),
+    # RWKV7 recurrent + shift state precision. "fp32" (default) keeps the
+    # upstream-exact state and is the only mode the prefix-cache consistency
+    # tests are pinned to. "bf16" halves the state read/write traffic of the
+    # decode step (5.37 GB per step at B=128) at the cost of rounding the
+    # recurrent state on every update. Opt-in only: never change the default
+    # without re-running the cold-vs-hit cache verification.
+    "VLLM_ASCEND_RWKV7_STATE_DTYPE": lambda: os.getenv("VLLM_ASCEND_RWKV7_STATE_DTYPE", "fp32"),
     # RWKV7 fused CMIX projection. Defaults to the reference path; set to 1
     # when validating the fused NPU kernel for this operator.
     "RWKV7_USE_FUSED_CMIX": lambda: bool(int(os.getenv("RWKV7_USE_FUSED_CMIX", "0"))),

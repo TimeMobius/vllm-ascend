@@ -85,8 +85,12 @@ if HAS_TRITON:
         value = tl.load(v_ptr + value_base + v_offsets).to(tl.float32)
         new_state = w * state + (kk * a) * sa + k * value[None, :]
 
+        # The cache may be bf16 (VLLM_ASCEND_RWKV7_STATE_DTYPE=bf16); make the
+        # rounding explicit so the store matches a tensor .to(cache.dtype).
         tl.store(
-            cache_base + d_offsets * V + v_offsets[None, :], new_state, mask=valid
+            cache_base + d_offsets * V + v_offsets[None, :],
+            new_state.to(cache_ptr.dtype.element_ty),
+            mask=valid,
         )
 
         if FOLD_FROM_NS:
