@@ -15,12 +15,22 @@ This patch redirects the two entry points to the byte-exact builders in
 :mod:`vllm_ascend.tokenizers.rwkv_structured_output` when the model tokenizer
 is an ``RWKVTokenizer``.  Every other tokenizer keeps the upstream behavior
 unchanged.
+
+The byte-vocabulary builder needs an xgrammar release whose ``TokenizerInfo``
+accepts ``encoded_vocab: list[bytes]`` and round-trips the bytes unchanged
+(``xgrammar>=0.2``; verified with 0.2.8, while the repository floor is still
+0.1.30).  Registration therefore probes that capability once at import time.
+When the probe fails the hooks are **not** installed and a warning is logged,
+so an older xgrammar keeps its original ``Unsupported tokenizer type`` error
+instead of failing per request in an unexpected way: guided decoding is
+unavailable, but the server and every other tokenizer are unaffected.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from vllm.logger import init_logger
 from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
 
 from vllm_ascend.tokenizers.rwkv_structured_output import (
@@ -29,8 +39,51 @@ from vllm_ascend.tokenizers.rwkv_structured_output import (
     is_rwkv_tokenizer,
 )
 
+logger = init_logger(__name__)
+
 _ORIGINAL_FROM_HF_ATTR = "_vllm_ascend_original_xgrammar_from_huggingface"
 _ORIGINAL_FILTER_SPECIAL_ATTR = "_vllm_ascend_original_xgrammar_filter_special_tokens"
+
+_MIN_XGRAMMAR = "xgrammar>=0.2 (raw byte vocabulary support; verified with 0.2.8)"
+
+# One-shot capability probe; also cached so a failed probe is not repeated.
+_byte_vocab_probe: bool | None = None
+_registration_done = False
+
+
+def _xgrammar_version() -> str:
+    try:
+        from xgrammar._version import __version__ as version
+    except ImportError:
+        return "not installed"
+    except Exception:  # noqa: BLE001 - an unknown version is fine for the warning
+        return "unknown"
+    return str(version)
+
+
+def _probe_byte_vocab_support() -> bool:
+    """Return True when xgrammar builds a byte-exact ``TokenizerInfo``.
+
+    Old xgrammar releases only accept ``list[str]`` (and re-encode it through
+    UTF-8), which cannot represent an RWKV byte vocabulary.  Probe both the
+    call and the round trip: a version that accepts bytes but does not return
+    them unchanged would silently corrupt the token mask.
+    """
+    probe_vocab = [b"a", b"\xff", b""]
+    try:
+        import xgrammar as xgr
+
+        tokenizer_info = xgr.TokenizerInfo(probe_vocab, xgr.VocabType.RAW)
+        return list(tokenizer_info.decoded_vocab) == probe_vocab
+    except Exception:  # noqa: BLE001 - any failure means "not supported"
+        return False
+
+
+def _supports_byte_vocab() -> bool:
+    global _byte_vocab_probe
+    if _byte_vocab_probe is None:
+        _byte_vocab_probe = _probe_byte_vocab_support()
+    return _byte_vocab_probe
 
 
 def _patch_xgrammar_from_huggingface() -> None:
@@ -84,5 +137,31 @@ def _patch_filter_special_tokens() -> None:
     XgrammarBackend._filter_special_tokens = _filter_special_tokens
 
 
-_patch_xgrammar_from_huggingface()
-_patch_filter_special_tokens()
+def apply_patch() -> bool:
+    """Install the RWKV structured-output hooks if xgrammar supports them.
+
+    Returns ``True`` when the hooks are installed.  Idempotent; on an
+    unsupported xgrammar it only logs a warning once and leaves every class
+    untouched, so constrained requests still get xgrammar's upstream
+    ``Unsupported tokenizer type`` error.
+    """
+    global _registration_done
+    if _registration_done:
+        return True
+    if not _supports_byte_vocab():
+        logger.warning_once(
+            "RWKV7 structured output (guided decoding) is disabled: the available "
+            "xgrammar (%s) cannot build a TokenizerInfo from a raw byte vocabulary. "
+            "Install %s to enable it. Constrained requests will keep failing with "
+            "xgrammar's original 'Unsupported tokenizer type' error.",
+            _xgrammar_version(),
+            _MIN_XGRAMMAR,
+        )
+        return False
+    _patch_xgrammar_from_huggingface()
+    _patch_filter_special_tokens()
+    _registration_done = True
+    return True
+
+
+apply_patch()

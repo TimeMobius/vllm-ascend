@@ -366,3 +366,76 @@ def test_structural_tag(full_compiler, tokenizer: RWKVTokenizer) -> None:
     ctx = full_compiler.compile_structural_tag(tags, ["<tool_call>"])
     assert _accepts(xgr.GrammarMatcher(ctx), tokenizer, '<tool_call>{"name": "get_weather"}</tool_call>')
     assert not _accepts(xgr.GrammarMatcher(ctx), tokenizer, '<tool_call>{"name": 3}</tool_call>')
+
+
+# ---------------------------------------------------------------------------
+# Version guard: an old xgrammar must degrade gracefully instead of crashing
+# ---------------------------------------------------------------------------
+
+
+def test_byte_vocab_probe_accepts_current_xgrammar() -> None:
+    from vllm_ascend.patch.platform import patch_rwkv_structured_output as patch_mod
+
+    assert patch_mod._probe_byte_vocab_support() is True
+    assert patch_mod._supports_byte_vocab() is True
+
+
+def test_apply_patch_registers_when_probe_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
+
+    from vllm_ascend.patch.platform import patch_rwkv_structured_output as patch_mod
+
+    calls: list[str] = []
+    monkeypatch.setattr(patch_mod, "_registration_done", False)
+    monkeypatch.setattr(patch_mod, "_supports_byte_vocab", lambda: True)
+    monkeypatch.setattr(patch_mod, "_patch_xgrammar_from_huggingface", lambda: calls.append("from_huggingface"))
+    monkeypatch.setattr(patch_mod, "_patch_filter_special_tokens", lambda: calls.append("filter_special_tokens"))
+
+    assert patch_mod.apply_patch() is True
+    assert calls == ["from_huggingface", "filter_special_tokens"]
+    assert patch_mod._registration_done is True
+    # The import-time registration really installed both hooks.
+    assert getattr(xgr.TokenizerInfo, patch_mod._ORIGINAL_FROM_HF_ATTR, None) is not None
+    assert getattr(XgrammarBackend, patch_mod._ORIGINAL_FILTER_SPECIAL_ATTR, None) is not None
+
+
+def test_apply_patch_skips_registration_with_old_xgrammar(
+    monkeypatch: pytest.MonkeyPatch, tokenizer: RWKVTokenizer
+) -> None:
+    from vllm_ascend.patch.platform import patch_rwkv_structured_output as patch_mod
+
+    warned: list[tuple[str, tuple]] = []
+    calls: list[str] = []
+    monkeypatch.setattr(patch_mod, "_registration_done", False)
+    monkeypatch.setattr(patch_mod, "_supports_byte_vocab", lambda: False)
+    monkeypatch.setattr(patch_mod, "_patch_xgrammar_from_huggingface", lambda: calls.append("from_huggingface"))
+    monkeypatch.setattr(patch_mod, "_patch_filter_special_tokens", lambda: calls.append("filter_special_tokens"))
+    monkeypatch.setattr(
+        patch_mod.logger,
+        "warning_once",
+        lambda message, *args: warned.append((message, args)),
+    )
+
+    # Put the upstream constructor back to model the pre-patch (old) world.
+    upstream_from_huggingface = getattr(xgr.TokenizerInfo, patch_mod._ORIGINAL_FROM_HF_ATTR)
+    monkeypatch.setattr(xgr.TokenizerInfo, "from_huggingface", upstream_from_huggingface)
+
+    assert patch_mod.apply_patch() is False
+    assert calls == []
+    assert len(warned) == 1
+    message, args = warned[0]
+    assert "RWKV7 structured output" in message
+    assert "xgrammar" in message
+    assert args  # installed xgrammar version + minimum version hint
+
+    # Degradation: a constrained request gets xgrammar's original error, for
+    # RWKV and for every other tokenizer, instead of failing unexpectedly.
+    with pytest.raises(ValueError, match="Unsupported tokenizer type"):
+        xgr.TokenizerInfo.from_huggingface(tokenizer)
+
+    class _NotAHfTokenizer:
+        def get_vocab(self) -> dict[str, int]:
+            return {"a": 0}
+
+    with pytest.raises(ValueError, match="Unsupported tokenizer type"):
+        xgr.TokenizerInfo.from_huggingface(_NotAHfTokenizer())

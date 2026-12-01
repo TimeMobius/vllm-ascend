@@ -15,6 +15,13 @@ is built directly from the vocabulary: ``encoded_vocab`` carries the raw token
 bytes and the vocabulary type is ``RAW``.  The model ``vocab_size`` from the
 model config must be passed in (not the tokenizer's internal power-of-64
 rounded size) so that the token bitmask lines up with the lm_head logits.
+
+The raw-byte form of ``TokenizerInfo`` (``encoded_vocab: list[bytes]`` with
+``VocabType.RAW``) requires ``xgrammar>=0.2``; it is verified with 0.2.8 while
+the repository floor is still 0.1.30.  The patch layer that installs this
+builder probes that capability once and skips installation on older releases
+(guided decoding is unavailable, the server is not affected); see
+:mod:`vllm_ascend.patch.platform.patch_rwkv_structured_output`.
 """
 
 from __future__ import annotations
