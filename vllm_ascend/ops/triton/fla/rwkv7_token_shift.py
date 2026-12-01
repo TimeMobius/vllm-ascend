@@ -129,7 +129,11 @@ def _token_shift_boundary_kernel(
     # subtracting (``cached_state.to(hidden.dtype) - hidden[0]``); doing the
     # subtraction in fp32 and rounding once afterwards differs by an ulp.
     tl.store(delta_ptr + start_row, cached.to(cur.dtype) - cur, mask=d_mask & live)
-    last = tl.load(x_ptr + end.to(tl.int64) * dim + d, mask=d_mask, other=0.0)
+    # ``end`` is ``start - 1`` for an empty request (the trailing padding rows of
+    # a captured prefill graph), so the source row of ``final_state`` has to
+    # carry the same liveness mask as the store that consumes it: an unmasked
+    # load would read one row before the tensor when the first request is empty.
+    last = tl.load(x_ptr + end.to(tl.int64) * dim + d, mask=d_mask & live, other=0.0)
     tl.store(final_ptr + r.to(tl.int64) * dim + d, last, mask=d_mask & live)
 
 
