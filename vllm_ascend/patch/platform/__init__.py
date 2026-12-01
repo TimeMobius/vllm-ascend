@@ -35,6 +35,7 @@ else:
     import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
 import vllm_ascend.patch.platform.patch_minimax_m2_config  # noqa
 
+import vllm_ascend.patch.platform.patch_rwkv_structured_output  # noqa
 import vllm_ascend.patch.platform.patch_structured_output  # noqa
 import vllm_ascend.patch.platform.patch_torch_accelerator  # noqa
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa
@@ -131,3 +132,26 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #    Future Plan:
 #       Remove this patch when upstream supports per-group or backend-defined
 #       prefill boundaries.
+#
+# ** File: platform/patch_rwkv_structured_output.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `xgrammar.TokenizerInfo.from_huggingface`
+#   2. `vllm.v1.structured_output.backend_xgrammar.XgrammarBackend._filter_special_tokens`
+#    Why:
+#       RWKV7 uses vllm-ascend's byte-level `RWKVTokenizer`, which implements
+#       vLLM's `TokenizerLike` protocol instead of `PreTrainedTokenizerBase`.
+#       xgrammar therefore rejects it with "Unsupported tokenizer type" and
+#       every structured-output request fails with HTTP 500.  The upstream
+#       special-token filter additionally round-trips the vocabulary through
+#       UTF-8, which corrupts the latin-1 view of the RWKV byte vocabulary.
+#    How:
+#       When the model tokenizer is an `RWKVTokenizer`, build the
+#       `TokenizerInfo` directly from the raw token bytes (`VocabType.RAW`,
+#       model config vocab size) and filter special tokens in byte space.
+#       Every other tokenizer keeps the upstream code path.
+#    Related PR (if no, explain why):
+#       No upstream PR: the byte-level builder is specific to vllm-ascend's
+#       RWKV tokenizer integration.
+#    Future Plan:
+#       Remove this patch when xgrammar or vLLM exposes a tokenizer-agnostic
+#       TokenizerInfo hook that vllm-ascend can implement directly.

@@ -512,6 +512,19 @@ class RWKVTokenizer(TokenizerLike):
     def get_vocab(self) -> dict[str, int]:
         return dict(self._vocab)
 
+    def get_vocab_bytes(self) -> dict[int, bytes]:
+        """Return the raw byte sequence of every token id in the vocabulary.
+
+        Special tokens that live outside the world vocabulary file are encoded
+        as UTF-8, matching :meth:`decode`.  Structured output needs this
+        byte-level view: :meth:`get_vocab` is latin-1 decoded for the text
+        tokenisation path and cannot be fed to xgrammar as-is.
+        """
+        vocab_bytes = dict(self._id_to_token)
+        for token_id, token in self._special_id_to_token.items():
+            vocab_bytes.setdefault(token_id, token.encode("utf-8"))
+        return vocab_bytes
+
     def get_added_vocab(self) -> dict[str, int]:
         return dict(self._added_vocab)
 
