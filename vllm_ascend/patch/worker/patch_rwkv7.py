@@ -2126,10 +2126,24 @@ def _patch_decode_fused_epilogue():
         cached_shift_state,
         v_first,
         has_initial_state=None,
+        delta=None,
+        shift_cache=None,
     ):
         # Reuse the branch's fused shift-delta kernel instead of the plain
         # cast+sub the champion tree used; same arithmetic, one fewer launch.
-        delta = shift_delta(cached_shift_state, hidden_states)
+        # With VLLM_ASCEND_RWKV7_SHIFT_CACHE_DIRECT the caller passes the state
+        # cache instead of a gathered shift row: read the row by slot id.
+        if delta is None:
+            if shift_cache is not None:
+                from vllm_ascend.ops.triton.fla.rwkv7_shift_direct import (
+                    rwkv7_delta_from_cache,
+                )
+
+                delta = rwkv7_delta_from_cache(
+                    shift_cache[0], shift_cache[1], shift_cache[2], hidden_states
+                )
+            else:
+                delta = shift_delta(cached_shift_state, hidden_states)
         r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
             hidden_states, delta, v_first
         )

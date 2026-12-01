@@ -162,6 +162,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     # recurrent state on every update. Opt-in only: never change the default
     # without re-running the cold-vs-hit cache verification.
     "VLLM_ASCEND_RWKV7_STATE_DTYPE": lambda: os.getenv("VLLM_ASCEND_RWKV7_STATE_DTYPE", "fp32"),
+    # RWKV7 decode token-shift from the state cache directly. 0 (default): the
+    # attention/FFN shift rows are first gathered into contiguous buffers by
+    # gather_ssm_states_pair; 1: the delta / cmix kernels read the cache row
+    # by slot id, dropping one gather launch and two temporary round trips per
+    # layer.  Bit-identical to the gather path (same dtype rounding).
+    "VLLM_ASCEND_RWKV7_SHIFT_CACHE_DIRECT": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_SHIFT_CACHE_DIRECT", "0")
+    ),
     # RWKV7 fused CMIX projection. Defaults to the reference path; set to 1
     # when validating the fused NPU kernel for this operator.
     "RWKV7_USE_FUSED_CMIX": lambda: bool(int(os.getenv("RWKV7_USE_FUSED_CMIX", "0"))),

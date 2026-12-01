@@ -939,13 +939,15 @@ class RWKV7FeedForward(nn.Module):
     def forward_decode_batch(
         self,
         hidden_states: torch.Tensor,
-        cached_state: torch.Tensor,
+        cached_state: torch.Tensor | None,
+        mixed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if _rwkv7_shift_addcmul is None:
-            delta = cached_state.to(hidden_states.dtype) - hidden_states
-            mixed = self._mix_inputs(hidden_states, delta)
-        else:
-            mixed = _rwkv7_shift_addcmul(cached_state, hidden_states, self.x_k)
+        if mixed is None:
+            if _rwkv7_shift_addcmul is None:
+                delta = cached_state.to(hidden_states.dtype) - hidden_states
+                mixed = self._mix_inputs(hidden_states, delta)
+            else:
+                mixed = _rwkv7_shift_addcmul(cached_state, hidden_states, self.x_k)
         hidden, _ = self.key(mixed)
         hidden = self.act_fn(hidden)
         hidden, _ = self.value(hidden)
@@ -1218,10 +1220,23 @@ class RWKV7Attention(nn.Module):
         hidden_states: torch.Tensor,
         recurrent_cache: torch.Tensor,
         slot_ids: torch.Tensor,
-        cached_shift_state: torch.Tensor,
+        cached_shift_state: torch.Tensor | None,
         v_first: torch.Tensor | None,
+        has_initial_state: torch.Tensor | None = None,
+        delta: torch.Tensor | None = None,
+        shift_cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        delta = _shift_delta(cached_shift_state, hidden_states)
+        if delta is None:
+            if shift_cache is not None:
+                from vllm_ascend.ops.triton.fla.rwkv7_shift_direct import (
+                    rwkv7_delta_from_cache,
+                )
+
+                delta = rwkv7_delta_from_cache(
+                    shift_cache[0], shift_cache[1], shift_cache[2], hidden_states
+                )
+            else:
+                delta = _shift_delta(cached_shift_state, hidden_states)
         r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
             hidden_states,
             delta,
@@ -1858,13 +1873,26 @@ class RWKV7Block(nn.Module, MambaBase):
         self,
         hidden_states: torch.Tensor,
         v_first: torch.Tensor | None,
-        attn_shift_state: torch.Tensor,
-        ffn_shift_state: torch.Tensor,
+        attn_shift_state: torch.Tensor | None,
+        ffn_shift_state: torch.Tensor | None,
         recurrent_cache: torch.Tensor,
         slot_ids: torch.Tensor,
         has_initial_state: torch.Tensor | None = None,
+        direct_shift: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         residual = hidden_states
+        attn_shift_cache = None
+        if direct_shift:
+            from vllm_ascend.ops.triton.fla.rwkv7_shift_direct import (
+                rwkv7_shift_addcmul_from_cache,
+            )
+
+            if has_initial_state is None:
+                has_initial_state = slot_ids.new_ones(slot_ids.shape, dtype=torch.bool)
+            # The attention shift state holds the previous block's *attn_input*
+            # (post pre_norm/attn_norm), so the delta must be evaluated inside
+            # the attention call where that tensor exists.
+            attn_shift_cache = (self.kv_cache[0], slot_ids, has_initial_state)
         if self.pre_norm is not None:
             residual = self.pre_norm(residual)
         if _rwkv7_norm is None:
@@ -1886,6 +1914,7 @@ class RWKV7Block(nn.Module, MambaBase):
             attn_shift_state,
             v_first,
             has_initial_state,
+            shift_cache=attn_shift_cache,
         )
         if _rwkv7_norm is None:
             hidden_states = residual + attn_out
@@ -1898,8 +1927,13 @@ class RWKV7Block(nn.Module, MambaBase):
                 self.ffn_norm.bias,
                 self.ffn_norm.eps,
             )
+        ffn_mixed = None
+        if direct_shift:
+            ffn_mixed = rwkv7_shift_addcmul_from_cache(
+                self.kv_cache[2], slot_ids, has_initial_state, ffn_input, self.ffn.x_k
+            )
         ffn_out, ffn_shift_state = self.ffn.forward_decode_batch(
-            ffn_input, ffn_shift_state
+            ffn_input, ffn_shift_state, mixed=ffn_mixed
         )
         return hidden_states + ffn_out, v_first_out, attn_shift_state, ffn_shift_state
 
@@ -2157,14 +2191,18 @@ class RWKV7Block(nn.Module, MambaBase):
                     : attn_metadata.num_decode_tokens
                 ]
                 decode_has_init = decode_seq_lens > 1
-                attn_shift, ffn_shift = (
-                    *gather_ssm_states_pair(
-                        self.kv_cache[0],
-                        self.kv_cache[2],
-                        decode_slot_ids,
-                        decode_has_init,
-                    ),
-                )
+                direct_shift = bool(envs.VLLM_ASCEND_RWKV7_SHIFT_CACHE_DIRECT)
+                if direct_shift:
+                    attn_shift = ffn_shift = None
+                else:
+                    attn_shift, ffn_shift = (
+                        *gather_ssm_states_pair(
+                            self.kv_cache[0],
+                            self.kv_cache[2],
+                            decode_slot_ids,
+                            decode_has_init,
+                        ),
+                    )
                 out, vf_out, attn_shift, ffn_shift = (
                     self._run_decode_batch_with_recurrent_cache(
                         hidden_states[: attn_metadata.num_decode_tokens],
@@ -2176,6 +2214,7 @@ class RWKV7Block(nn.Module, MambaBase):
                         self.kv_cache[1],
                         decode_slot_ids,
                         decode_has_init,
+                        direct_shift=direct_shift,
                     )
                 )
             else:
