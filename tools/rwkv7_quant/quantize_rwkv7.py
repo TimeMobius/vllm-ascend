@@ -80,6 +80,10 @@ def _quantize_w8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torc
     w = weight.to(torch.float32)
     amax = w.abs().amax(dim=1)
     scale = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
+    # Round the scale to the *stored* dtype before quantizing, otherwise the
+    # bf16 rounding of the scale (~0.4 %) can push elements past +-127 and
+    # double the worst-case per-row error.
+    scale = scale.to(weight.dtype).float()
     q = torch.round(w / scale.unsqueeze(1)).clamp_(-127, 127).to(torch.int8)
     return (
         q.contiguous(),
