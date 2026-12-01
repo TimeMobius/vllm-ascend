@@ -105,6 +105,7 @@ def rwkv7_mix6_fwd_kernel(
 def rwkv7_mix6_tiled_fwd_kernel(
     x,
     delta,
+    cached,
     x_r,
     x_w,
     x_k,
@@ -121,6 +122,7 @@ def rwkv7_mix6_tiled_fwd_kernel(
     HIDDEN_SIZE: tl.constexpr,
     BLOCKS_PER_ROW: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    FUSE_DELTA: tl.constexpr,
 ):
     """Row-tiled variant for any HIDDEN_SIZE that is a multiple of BLOCK_SIZE.
 
@@ -142,7 +144,15 @@ def rwkv7_mix6_tiled_fwd_kernel(
         cols = column_start + cols_in_block
 
         x_vals = tl.load(x + offsets).to(tl.float32)
-        delta_vals = tl.load(delta + offsets).to(tl.float32)
+        if FUSE_DELTA:
+            # rwkv7_delta in-register, rounding points included: the standalone
+            # kernel rounds the fp32 state to the hidden dtype *before* the
+            # subtraction and rounds the difference again on the way out.
+            cached_vals = tl.load(cached + offsets).to(tl.float32)
+            cached_vals = cached_vals.to(x.dtype.element_ty).to(tl.float32)
+            delta_vals = (cached_vals - x_vals).to(x.dtype.element_ty).to(tl.float32)
+        else:
+            delta_vals = tl.load(delta + offsets).to(tl.float32)
 
         x_r_vals = tl.load(x_r + cols).to(tl.float32)
         x_w_vals = tl.load(x_w + cols).to(tl.float32)
@@ -230,6 +240,7 @@ def rwkv7_mix6_reference(
     x_v: torch.Tensor,
     x_a: torch.Tensor,
     x_g: torch.Tensor,
+    cached: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -261,6 +272,7 @@ def rwkv7_mix6(
     x_v: torch.Tensor,
     x_a: torch.Tensor,
     x_g: torch.Tensor,
+    cached: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -288,11 +300,20 @@ def rwkv7_mix6(
         Tuple of 6 tensors, each of same shape as hidden_states:
         (xr, xw, xk, xv, xa, xg)
     """
-    if hidden_states.shape != delta.shape:
+    shift_source = delta if delta is not None else cached
+    if shift_source is None:
+        raise ValueError("one of `delta` or `cached` must be provided.")
+    if hidden_states.shape != shift_source.shape:
         raise ValueError(
-            "`hidden_states` and `delta` must have the same shape, got "
-            f"{hidden_states.shape} and {delta.shape}."
+            "`hidden_states` and the shift source must have the same shape, got "
+            f"{hidden_states.shape} and {shift_source.shape}."
         )
+    if cached is not None and cached.dtype not in (
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+    ):
+        raise ValueError(f"`cached` must be a float tensor, got {cached.dtype}.")
 
     # Store original shape for 3D restoration after triton kernel
     original_shape = hidden_states.shape
@@ -301,7 +322,9 @@ def rwkv7_mix6(
     # Flatten 3D to 2D for triton kernel (which expects [batch*seq, hidden])
     if is_3d:
         hidden_states = hidden_states.flatten(0, 1)
-        delta = delta.flatten(0, 1)
+        if cached is not None:
+            cached = cached.flatten(0, 1)
+        delta = delta.flatten(0, 1) if delta is not None else None
 
     # Fall back to reference when triton-ascend is unavailable or device is not suitable
     if (
@@ -309,11 +332,17 @@ def rwkv7_mix6(
         or hidden_states.device.type not in ("npu", "cuda")
         or hidden_states.numel() == 0
         or not hidden_states.is_contiguous()
-        or not delta.is_contiguous()
+        or (cached is None and (delta is None or not delta.is_contiguous()))
+        or (cached is not None and not cached.is_contiguous())
     ):
+        ref_delta = (
+            delta
+            if cached is None
+            else cached.to(hidden_states.dtype) - hidden_states
+        )
         xr, xw, xk, xv, xa, xg = rwkv7_mix6_reference(
             hidden_states=hidden_states,
-            delta=delta,
+            delta=ref_delta,
             x_r=x_r,
             x_w=x_w,
             x_k=x_k,
@@ -333,6 +362,20 @@ def rwkv7_mix6(
 
     numel = hidden_states.numel()
     hidden_size = hidden_states.shape[-1]
+    # Only the row-tiled kernel below carries the fused shift-delta branch; on
+    # every other launch path materialise `delta` so the arithmetic (and the
+    # bf16 rounding of the standalone `rwkv7_delta`) stays identical.
+    row_path = (
+        hidden_states.device.type == "npu"
+        and hidden_size >= 1024
+        and hidden_size % 1024 == 0
+    )
+    tiled_path = (
+        hidden_states.device.type == "npu" and _pick_tile_size(hidden_size) > 0
+    )
+    if cached is not None and (row_path or not tiled_path):
+        delta = cached.to(hidden_states.dtype) - hidden_states
+        cached = None
     output_dtype = hidden_states.dtype
     xr = torch.empty_like(hidden_states, dtype=output_dtype)
     xw = torch.empty_like(hidden_states, dtype=output_dtype)
@@ -389,7 +432,11 @@ def rwkv7_mix6(
             ),
             num_warps=4,
         )
-    elif hidden_states.device.type == "npu" and _pick_tile_size(hidden_size) > 0:
+    elif (
+        hidden_states.device.type == "npu"
+        and _pick_tile_size(hidden_size) > 0
+        and (cached is not None or delta is not None)
+    ):
         # Generic row-tiled path: any hidden_size that is a multiple of a
         # reasonably sized power of two. This covers the model widths the
         # 1024-only branch above misses (H=2560 -> BLOCK=512), where the
@@ -403,7 +450,8 @@ def rwkv7_mix6(
             tiled_grid,
             (
                 hidden_states,
-                delta,
+                hidden_states if delta is None else delta,
+                hidden_states if cached is None else cached,
                 x_r,
                 x_w,
                 x_k,
@@ -420,6 +468,7 @@ def rwkv7_mix6(
                 hidden_size,
                 hidden_size // tile,
                 tile,
+                cached is not None,
             ),
             num_warps=4,
         )

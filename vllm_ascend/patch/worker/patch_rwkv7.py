@@ -907,8 +907,9 @@ def _patch_recurrent_inputs():
     def _project_recurrent_inputs_ascend(
         self,
         hidden_states: torch.Tensor,
-        delta: torch.Tensor,
+        delta: torch.Tensor | None,
         v_first: torch.Tensor | None,
+        shift_cache: torch.Tensor | None = None,
     ):
         # The six mix vectors are constant parameters; their squeezed views are
         # cached once instead of rebuilding twelve aten view ops per layer.
@@ -929,7 +930,14 @@ def _patch_recurrent_inputs():
         mix6_guard_passed = False
         mix6_used = False
         if _can_use_mix6_kernel(
-            hidden_states, delta, x_r, x_w, x_k, x_v, x_a, x_g
+            hidden_states,
+            delta if delta is not None else shift_cache,
+            x_r,
+            x_w,
+            x_k,
+            x_v,
+            x_a,
+            x_g,
         ):
             mix6_guard_passed = True
             try:
@@ -942,6 +950,7 @@ def _patch_recurrent_inputs():
                     x_v=x_v,
                     x_a=x_a,
                     x_g=x_g,
+                    cached=shift_cache,
                 )
                 mix6_used = True
                 dispatch_hit(DispatchKind.MIX6)
@@ -950,6 +959,8 @@ def _patch_recurrent_inputs():
                 mix6_used = False
 
         if not mix6_used:
+            if delta is None:
+                delta = shift_cache.to(hidden_states.dtype) - hidden_states
             xr = hidden_states.addcmul(delta, x_r)
             xw = hidden_states.addcmul(delta, x_w)
             xk = hidden_states.addcmul(delta, x_k)
@@ -2034,6 +2045,10 @@ _FUSED_DECODE_KK_PRE = os.environ.get(
 _FUSED_DECODE_CAST4 = os.environ.get(
     "VLLM_ASCEND_RWKV7_FUSED_DECODE_CAST4", "1"
 ) != "0"
+#: ``rwkv7_delta`` folded into ``rwkv7_mix6`` (F3).
+_FUSED_DECODE_MIX6_DELTA = os.environ.get(
+    "VLLM_ASCEND_RWKV7_FUSED_DECODE_MIX6_DELTA", "1"
+) != "0"
 
 
 def _cached_epilogue_params(self):
@@ -2331,10 +2346,11 @@ def _patch_decode_fused_epilogue():
         delta=None,
         shift_cache=None,
     ):
-        # Reuse the branch's fused shift-delta kernel instead of the plain
-        # cast+sub the champion tree used; same arithmetic, one fewer launch.
-        # With VLLM_ASCEND_RWKV7_SHIFT_CACHE_DIRECT the caller passes the state
-        # cache instead of a gathered shift row: read the row by slot id.
+        # Two ways to avoid materialising the shift delta, in priority order:
+        # 1. cache-direct mode passes the state cache instead of a gathered row,
+        #    so the row is read by slot id here;
+        # 2. otherwise mix6 folds ``delta = cached - hidden`` in-register, which
+        #    needs no delta tensor at all.
         if delta is None:
             if shift_cache is not None:
                 from vllm_ascend.ops.triton.fla.rwkv7_shift_direct import (
@@ -2344,7 +2360,7 @@ def _patch_decode_fused_epilogue():
                 delta = rwkv7_delta_from_cache(
                     shift_cache[0], shift_cache[1], shift_cache[2], hidden_states
                 )
-            else:
+            elif not _FUSED_DECODE_MIX6_DELTA:
                 delta = shift_delta(cached_shift_state, hidden_states)
         # The fused path below normalises the raw key in-register, so the
         # projection must not materialise k_adj/kk for this one call. Any
@@ -2355,7 +2371,10 @@ def _patch_decode_fused_epilogue():
         self._ascend_decode_gates_fp32_scope = True
         try:
             r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
-                hidden_states, delta, v_first
+                hidden_states,
+                delta,
+                v_first,
+                shift_cache=cached_shift_state if delta is None else None,
             )
         finally:
             self._ascend_decode_kk_fused_scope = previous_scope

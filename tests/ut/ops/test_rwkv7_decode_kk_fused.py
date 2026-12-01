@@ -16,7 +16,8 @@ import torch
 
 from vllm_ascend.models.rwkv7 import LOG_DECAY_SCALE
 from vllm_ascend.ops.triton.fla.rwkv7_kk_pre import rwkv7_kk_pre
-from vllm_ascend.ops.triton.fla.rwkv7_postproj import rwkv7_gates
+from vllm_ascend.ops.triton.fla.rwkv7_mix6 import rwkv7_mix6
+from vllm_ascend.ops.triton.fla.rwkv7_postproj import rwkv7_delta, rwkv7_gates
 from vllm_ascend.ops.triton.fla.rwkv7_recurrent_epilogue_fused import (
     rwkv7_recurrent_epilogue_fused,
     rwkv7_recurrent_epilogue_kk_fused,
@@ -170,6 +171,46 @@ class TestGatesFp32Outputs(unittest.TestCase):
         self.assertIsNone(v2)
         self.assertTrue(torch.equal(w1.float(), w2))
         self.assertTrue(torch.equal(a1.float(), a2))
+
+
+class TestMix6DeltaFusion(unittest.TestCase):
+    """``delta = shift_cache - hidden`` folded into ``rwkv7_mix6`` (F3)."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.npu.is_available():
+            raise unittest.SkipTest("NPU not available, skipping RWKV7 tests")
+
+    def test_matches_two_kernel_chain(self):
+        # The model's width (H=2560) and both graph-friendly batch sizes.
+        for B in (8, 128):
+            with self.subTest(B=B):
+                H = 2560
+                torch.manual_seed(B)
+                x = torch.randn(B, H, device="npu", dtype=torch.bfloat16)
+                cached = torch.randn(B, H, device="npu", dtype=torch.float32)
+                xs = [
+                    torch.randn(H, device="npu", dtype=torch.float32)
+                    for _ in range(6)
+                ]
+                delta = rwkv7_delta(cached, x)
+                expected = rwkv7_mix6(x, delta, *xs)
+                actual = rwkv7_mix6(x, None, *xs, cached=cached)
+                for ref, got in zip(expected, actual):
+                    self.assertTrue(torch.equal(ref, got))
+
+    def test_other_width_falls_back(self):
+        # H=2500 is not tile-friendly: the wrapper must keep the delta path.
+        H = 2500
+        torch.manual_seed(0)
+        x = torch.randn(4, H, device="npu", dtype=torch.bfloat16)
+        cached = torch.randn(4, H, device="npu", dtype=torch.float32)
+        xs = [torch.randn(H, device="npu", dtype=torch.float32) for _ in range(6)]
+        delta = rwkv7_delta(cached, x)
+        expected = rwkv7_mix6(x, delta, *xs)
+        actual = rwkv7_mix6(x, None, *xs, cached=cached)
+        for ref, got in zip(expected, actual):
+            self.assertTrue(torch.equal(ref, got))
 
 
 if __name__ == "__main__":
