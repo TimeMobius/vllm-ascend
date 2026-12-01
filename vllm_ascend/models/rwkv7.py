@@ -4,8 +4,8 @@
 
 import os
 import re
-from dataclasses import replace
 from collections.abc import Iterable
+from dataclasses import replace
 from itertools import islice
 from math import log2
 from typing import Final
@@ -425,7 +425,7 @@ def _rwkv7_recurrent_scan(
     return torch.stack(outputs, dim=0), recurrent_state
 
 
-_VARLEN_BOUNDS_CACHE: dict[int, list[int]] = {}
+_VARLEN_BOUNDS_CACHE: dict[tuple[int, int], list[int]] = {}
 
 
 def _varlen_seq_bounds(
@@ -439,13 +439,16 @@ def _varlen_seq_bounds(
     while an ACL graph is captured and pure overhead outside it. Prefer the
     caller's CPU copy, then vllm's own ``query_start_loc_cpu``, and finally a
     uniform-batch reconstruction (the same trick GDN uses on 310P).
+
+    Only the uniform reconstruction is cached, keyed by both the sequence count
+    and the token count: that case is a pure function of those two numbers. A
+    real varlen batch can have the same sequence count with different
+    boundaries, so caching the metadata-derived copy would hand the next batch
+    the previous batch's splits.
     """
     if seq_bounds_cpu is not None:
         return [int(v) for v in seq_bounds_cpu.tolist()]
     n_seq = int(query_start_loc.numel()) - 1
-    cached = _VARLEN_BOUNDS_CACHE.get(n_seq)
-    if cached is not None:
-        return cached
     try:
         from vllm.forward_context import get_forward_context
 
@@ -462,15 +465,17 @@ def _varlen_seq_bounds(
                 continue
             if cpu.device.type != "cpu" or cpu.numel() - 1 != n_seq:
                 continue
-            bounds = [int(v) for v in cpu.tolist()]
-            _VARLEN_BOUNDS_CACHE[n_seq] = bounds
-            return bounds
+            return [int(v) for v in cpu.tolist()]
     except Exception:
         pass
     if n_seq > 0 and total_tokens % n_seq == 0:
+        key = (n_seq, total_tokens)
+        cached = _VARLEN_BOUNDS_CACHE.get(key)
+        if cached is not None:
+            return cached
         step = total_tokens // n_seq
         bounds = [idx * step for idx in range(n_seq + 1)]
-        _VARLEN_BOUNDS_CACHE[n_seq] = bounds
+        _VARLEN_BOUNDS_CACHE[key] = bounds
         return bounds
     return None
 
