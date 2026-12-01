@@ -62,6 +62,10 @@ class MockModelConfig:
     skip_tokenizer_init: bool = False
     is_encoder_decoder: bool = False
     is_multimodal_model: bool = False
+    # Read by the pinned vLLM renderer base class when it sizes its blocking
+    # tokenizer pool and decides whether multimodal inputs are accepted.
+    renderer_num_workers: int = 1
+    supports_multimodal_inputs: bool = False
 
 
 @dataclass
@@ -212,6 +216,9 @@ def test_rwkv_renderer_get_generation_config_fields_no_tokenizer() -> None:
 
 
 class MockChatParams:
+    # The pinned renderer base class reads this attribute directly.
+    media_io_kwargs: dict[str, Any] = {}
+
     def __init__(self, **kwargs: Any) -> None:
         self._kwargs = kwargs
 

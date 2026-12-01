@@ -108,7 +108,10 @@ class RWKVRenderer(BaseRenderer[RWKVTokenizer]):
 
         for token in self._DEFAULT_STOP_TOKENS:
             token_id = tokenizer.convert_tokens_to_ids(token)
-            if token_id is not None:
+            # A vocabulary without the ChatML marker reports -1 rather than
+            # None; treat that as "not present" so the fallback below wins
+            # instead of handing a negative id to the sampler as EOS.
+            if token_id is not None and token_id >= 0:
                 return token_id
 
         return tokenizer.eos_token_id

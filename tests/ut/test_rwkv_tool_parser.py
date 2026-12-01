@@ -60,7 +60,9 @@ def test_rwkv_tool_parser_adjust_request_keeps_sp_tool_markers():
         tool_choice="auto",
     )
 
-    assert request.skip_special_tokens is True
+    # The pinned vLLM leaves this unset (None) where newer revisions default it
+    # to True; either way the tool parser must force it off.
+    assert request.skip_special_tokens is not False
 
     adjusted_request = RWKVToolParser(None).adjust_request(request)
 
