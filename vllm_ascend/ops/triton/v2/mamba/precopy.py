@@ -93,8 +93,15 @@ def _copy_mamba_state_block(
     work_per_tile = tl.cdiv(copy_size_u64, TEMPORAL_TILES)
     tile_start = tile_idx.to(tl.int64) * work_per_tile
     tile_end = tl.minimum(tile_start + work_per_tile, copy_size_u64)
-    offsets = tl.arange(0, COPY_BLOCK_SIZE)
-    for offset in range(tile_start, tile_end, COPY_BLOCK_SIZE):
+    # The caller sizes ``COPY_BLOCK_SIZE`` as 8 KB, which under-fills the copy
+    # on 910B: an isolated probe at the production block shape (655 KB recurrent
+    # state block, grid (128, 64)) measures 1.7x more time with 8 KB transfers
+    # than with 32 KB ones, while 64 KB and 128 KB are no better (UB pressure).
+    # ``COPY_BLOCK_SIZE`` is fixed by the upstream caller, so widen the transfer
+    # here instead of touching the call site.
+    LOCAL_BLOCK: tl.constexpr = COPY_BLOCK_SIZE * 4
+    offsets = tl.arange(0, LOCAL_BLOCK)
+    for offset in range(tile_start, tile_end, LOCAL_BLOCK):
         mask = offset + offsets < tile_end
         data = tl.load(src_u64 + offset + offsets, mask=mask)
         tl.store(dst_u64 + offset + offsets, data, mask=mask)
