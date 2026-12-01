@@ -16,6 +16,7 @@ from vllm_ascend.ops.triton.fla.fused_recurrent_rwkv7_ref import (
 from vllm_ascend.ops.triton.fla.rwkv7_epilogue import (
     rwkv7_lnx_rkvres_xg,
     rwkv7_lnx_rkvres_xg_reference,
+    rwkv7_lnx_rkvres_xg_with_corr,
 )
 from vllm_ascend.ops.triton.fla.rwkv7_kk_pre import (
     rwkv7_kk_pre,

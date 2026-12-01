@@ -57,9 +57,11 @@ if HAS_TRITON:
         a,
         k_k,
         k_a,
+        r_k,
         o,
         k_adj_out,
         kk_out,
+        corr_out,
         h0,
         ht,
         checkpoint_positions,
@@ -75,6 +77,7 @@ if HAS_TRITON:
         BK: tl.constexpr,
         BV: tl.constexpr,
         WRITE_PRE: tl.constexpr,
+        WRITE_CORR: tl.constexpr,
         USE_INITIAL_STATE: tl.constexpr,
         STORE_FINAL_STATE: tl.constexpr,
         STORE_CHECKPOINT_STATE: tl.constexpr,
@@ -106,6 +109,7 @@ if HAS_TRITON:
         p_o = o + bos * H * V + i_h * V + o_v
         p_k_adj = k_adj_out + bos * H * K + i_h * K + o_k
         p_kk = kk_out + bos * H * K + i_h * K + o_k
+        p_corr = corr_out + bos * H + i_h
 
         mask_k = o_k < K
         mask_v = o_v < V
@@ -115,6 +119,8 @@ if HAS_TRITON:
         # Per-head modulation weights: loop invariant, one 64-lane load each.
         b_k_k = tl.load(k_k + i_h * K + o_k, mask=mask_k, other=0).to(tl.float32)
         b_k_a = tl.load(k_a + i_h * K + o_k, mask=mask_k, other=0).to(tl.float32)
+        if WRITE_CORR:
+            b_r_k = tl.load(r_k + i_h * K + o_k, mask=mask_k, other=0).to(tl.float32)
         # Every value block of a head computes the same k_adj/kk, so only the
         # first one writes them out.
         write_mask = (i_v == 0) & mask_k
@@ -148,6 +154,14 @@ if HAS_TRITON:
             if WRITE_PRE:
                 tl.store(p_k_adj, b_k, mask=write_mask)
                 tl.store(p_kk, b_kk, mask=write_mask)
+            if WRITE_CORR:
+                # sum(r * k_adj * r_k) for the epilogue: the exact fp32 product
+                # and 64-lane reduction order the epilogue performs.
+                tl.store(
+                    p_corr,
+                    tl.sum(b_r * b_k * b_r_k, axis=0),
+                    mask=(i_v == 0),
+                )
 
             # --- recurrent scan (identical to fused_recurrent_rwkv7) ---
             b_act_a = -b_kk
@@ -186,6 +200,7 @@ if HAS_TRITON:
             p_a += H * K
             p_k_adj += H * K
             p_kk += H * K
+            p_corr += H
             p_o += H * V
 
         if STORE_FINAL_STATE:
@@ -223,6 +238,7 @@ def rwkv7_kk_recurrent_fused(
     k_k: torch.Tensor,
     k_a: torch.Tensor,
     *,
+    r_k: torch.Tensor | None = None,
     eps: float = 1e-12,
     scale: float = 1.0,
     initial_state: torch.Tensor | None = None,
@@ -249,13 +265,15 @@ def rwkv7_kk_recurrent_fused(
         a: [B, T, H, K] activation gate (same dtype as ``k``).
         k_k: [H, K] fp32 key modulation weight.
         k_a: [H, K] fp32 activation modulation weight.
+        r_k: [H, K] fp32 recurrent-correction weight; when given, the scan also
+            emits the epilogue's ``correction_scale`` (see ``corr_scale``).
         eps: L2-normalisation epsilon (``rwkv7_kk_pre`` uses 1e-12).
         write_pre: materialise ``k_adj``/``kk`` for the epilogue.
         k_adj_out: optional buffer for ``k_adj`` (allocated when omitted).
         kk_out: optional buffer for ``kk`` (allocated when omitted).
 
     Returns:
-        (output, final_state, checkpoint_states, k_adj, kk)
+        (output, final_state, checkpoint_states, k_adj, kk, corr_scale)
     """
     if r.ndim != 4:
         raise ValueError(f"`r` must be 4D, got {r.ndim}.")
@@ -290,6 +308,9 @@ def rwkv7_kk_recurrent_fused(
         else torch.empty_like(k, dtype=pre_dtype)
     )
     kk = kk_out if kk_out is not None else torch.empty_like(k, dtype=pre_dtype)
+    corr_scale = None
+    if r_k is not None:
+        corr_scale = torch.empty((B * T * H,), device=r.device, dtype=torch.float32)
 
     h0 = initial_state
     ht = None
@@ -313,9 +334,11 @@ def rwkv7_kk_recurrent_fused(
         a.contiguous(),
         k_k.contiguous(),
         k_a.contiguous(),
+        r_k if r_k is not None else k_k,
         o,
         k_adj,
         kk,
+        corr_scale if corr_scale is not None else kk,
         h0,
         ht,
         checkpoint_positions,
@@ -331,7 +354,8 @@ def rwkv7_kk_recurrent_fused(
         BK=BK,
         BV=BV,
         WRITE_PRE=write_pre,
+        WRITE_CORR=r_k is not None,
         num_warps=4,
         num_stages=3,
     )
-    return o, ht, hc, k_adj, kk
+    return o, ht, hc, k_adj, kk, corr_scale

@@ -78,6 +78,7 @@ def _get_ascend_ops():
                 rwkv7_kk_recurrent_matches_kk_pre,
                 rwkv7_lnx_rkvres_xg,
                 rwkv7_lnx_rkvres_xg_reference,
+                rwkv7_lnx_rkvres_xg_with_corr,
                 rwkv7_mix6,
             )
 
@@ -93,6 +94,9 @@ def _get_ascend_ops():
                     "rwkv7_lnx_rkvres_xg": staticmethod(rwkv7_lnx_rkvres_xg),
                     "rwkv7_lnx_rkvres_xg_reference": staticmethod(
                         rwkv7_lnx_rkvres_xg_reference
+                    ),
+                    "rwkv7_lnx_rkvres_xg_with_corr": staticmethod(
+                        rwkv7_lnx_rkvres_xg_with_corr
                     ),
                     "rwkv7_mix6": staticmethod(rwkv7_mix6),
                     "rwkv7_kk_pre": staticmethod(rwkv7_kk_pre),
@@ -113,6 +117,7 @@ def _get_ascend_ops():
                     "fused_recurrent_rwkv7": None,
                     "rwkv7_lnx_rkvres_xg": None,
                     "rwkv7_lnx_rkvres_xg_reference": None,
+                    "rwkv7_lnx_rkvres_xg_with_corr": None,
                     "rwkv7_mix6": None,
                     "rwkv7_kk_pre": None,
                     "rwkv7_kk_recurrent_fused": None,
@@ -746,6 +751,7 @@ def _patch_finalize_attention_output():
         v: torch.Tensor,
         g: torch.Tensor,
         hidden_dtype: torch.dtype,
+        corr_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Ascend-optimized attention output finalization.
@@ -816,19 +822,34 @@ def _patch_finalize_attention_output():
             )
             # Emit the hidden dtype straight from the kernel: the fp32 store
             # plus the follow-up `.to(hidden_dtype)` copy are both redundant.
-            output = ops.rwkv7_lnx_rkvres_xg(
-                recurrent_output=recurrent_output,
-                r=r,
-                k=k,
-                v=v,
-                r_k=local_r_k,
-                weight=local_weight,
-                bias=local_bias,
-                g=g,
-                eps=self.g_norm.eps,
-                output_dtype=hidden_dtype,
-                rows=rows,
-            )
+            if corr_scale is not None and ops.rwkv7_lnx_rkvres_xg_with_corr is not None:
+                # The caller already had r and k in registers, so the only
+                # thing this kernel needs from them is one scalar per row.
+                output = ops.rwkv7_lnx_rkvres_xg_with_corr(
+                    recurrent_output,
+                    v,
+                    corr_scale,
+                    local_weight,
+                    local_bias,
+                    g,
+                    eps=self.g_norm.eps,
+                    output_dtype=hidden_dtype,
+                    rows=rows,
+                )
+            else:
+                output = ops.rwkv7_lnx_rkvres_xg(
+                    recurrent_output=recurrent_output,
+                    r=r,
+                    k=k,
+                    v=v,
+                    r_k=local_r_k,
+                    weight=local_weight,
+                    bias=local_bias,
+                    g=g,
+                    eps=self.g_norm.eps,
+                    output_dtype=hidden_dtype,
+                    rows=rows,
+                )
             dispatch_hit(DispatchKind.EPILOGUE)
             if _can_use_direct_linear(self.o_proj, output):
                 output = _direct_linear(self.o_proj, output)
@@ -847,6 +868,7 @@ def _patch_finalize_attention_output():
                 hidden_dtype,
             )
 
+    _finalize_attention_output_ascend._ascend_accepts_corr = True
     RWKV7Attention._finalize_attention_output = _finalize_attention_output_ascend
     RWKV7Attention._ASCEND_EPILOGUE_PATCHED = True
 
@@ -1369,8 +1391,19 @@ def _patch_prefill_kk_recurrent():
             a.unsqueeze(0),
             self._ascend_k_k_fp32,
             self._ascend_k_a_fp32,
+            r_k=self._ascend_r_k_fp32,
             **kwargs,
         )
+
+    def _finalize_with_corr(self, recurrent_output, r, k, v, g, dtype, corr):
+        """Epilogue call that hands the correction scale over when available."""
+        if corr is not None and getattr(
+            RWKV7Attention._finalize_attention_output, "_ascend_accepts_corr", False
+        ):
+            return self._finalize_attention_output(
+                recurrent_output, r, k, v, g, dtype, corr_scale=corr
+            )
+        return self._finalize_attention_output(recurrent_output, r, k, v, g, dtype)
 
     def _forward_prefill_cache_all_ascend(
         self,
@@ -1394,9 +1427,16 @@ def _patch_prefill_kk_recurrent():
         checkpoint_offsets = block_boundary_positions.new_tensor(
             [0, block_boundary_positions.numel()]
         )
+        corr = None
         if kk is None:
-            recurrent_output, final_recurrent_state, checkpoint_states, k, _ = (
-                _fused_scan(
+            (
+                recurrent_output,
+                final_recurrent_state,
+                checkpoint_states,
+                k,
+                _,
+                corr,
+            ) = _fused_scan(
                 self,
                 r,
                 w,
@@ -1407,8 +1447,7 @@ def _patch_prefill_kk_recurrent():
                 output_final_state=True,
                 checkpoint_positions=block_boundary_positions,
                 checkpoint_offsets=checkpoint_offsets,
-                    output_checkpoint_states=True,
-                )
+                output_checkpoint_states=True,
             )
             k = k.squeeze(0)
         else:
@@ -1429,8 +1468,8 @@ def _patch_prefill_kk_recurrent():
             )
         assert final_recurrent_state is not None
         assert checkpoint_states is not None
-        output = self._finalize_attention_output(
-            recurrent_output.squeeze(0), r, k, v, g, hidden_states.dtype
+        output = _finalize_with_corr(
+            self, recurrent_output.squeeze(0), r, k, v, g, hidden_states.dtype, corr
         )
         return (
             output,
@@ -1459,9 +1498,16 @@ def _patch_prefill_kk_recurrent():
         initial_state = (
             None if recurrent_state is None else recurrent_state.to(torch.float32)
         )
+        corr = None
         if kk is None:
-            recurrent_output, final_recurrent_state, checkpoint_states, k, _ = (
-                _fused_scan(
+            (
+                recurrent_output,
+                final_recurrent_state,
+                checkpoint_states,
+                k,
+                _,
+                corr,
+            ) = _fused_scan(
                 self,
                 r,
                 w,
@@ -1473,8 +1519,7 @@ def _patch_prefill_kk_recurrent():
                 cu_seqlens=query_start_loc,
                 checkpoint_positions=checkpoint_positions,
                 checkpoint_offsets=checkpoint_offsets,
-                    output_checkpoint_states=checkpoint_positions is not None,
-                )
+                output_checkpoint_states=checkpoint_positions is not None,
             )
             k = k.squeeze(0)
         else:
@@ -1494,8 +1539,8 @@ def _patch_prefill_kk_recurrent():
             )
         assert final_recurrent_state is not None
         assert checkpoint_states is not None
-        output = self._finalize_attention_output(
-            recurrent_output.squeeze(0), r, k, v, g, hidden_states.dtype
+        output = _finalize_with_corr(
+            self, recurrent_output.squeeze(0), r, k, v, g, hidden_states.dtype, corr
         )
         return (
             output,
@@ -1519,8 +1564,16 @@ def _patch_prefill_kk_recurrent():
         r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
             hidden_states, delta, v_first
         )
+        corr = None
         if kk is None:
-            recurrent_output, final_recurrent_state, _, k, _ = _fused_scan(
+            (
+                recurrent_output,
+                final_recurrent_state,
+                _,
+                k,
+                _,
+                corr,
+            ) = _fused_scan(
                 self,
                 r,
                 w,
@@ -1546,8 +1599,8 @@ def _patch_prefill_kk_recurrent():
                 query_start_loc,
                 recurrent_state,
             )
-        output = self._finalize_attention_output(
-            recurrent_output, r, k, v, g, hidden_states.dtype
+        output = _finalize_with_corr(
+            self, recurrent_output, r, k, v, g, hidden_states.dtype, corr
         )
         return output, final_shift_state, final_recurrent_state, v_first_out
 

@@ -41,6 +41,7 @@ def _inputs(T, H, D, V, key_dtype=torch.bfloat16, seed=0):
         "k_k": torch.randn(H, D, device="npu", dtype=torch.float32) * 0.1,
         "k_a": torch.randn(H, D, device="npu", dtype=torch.float32) * 0.1,
         "h0": torch.randn(H, D, V, device="npu", dtype=torch.float32) * 0.05,
+        "r_k": torch.randn(H, D, device="npu", dtype=torch.float32),
     }
 
 
@@ -77,9 +78,11 @@ def _two_kernel_path(x, cu_seqlens, ckpt=None):
     return k_adj, kk, o, ht, hc
 
 
-def _fused_path(x, cu_seqlens, ckpt=None, write_pre=True, k_adj_out=None, kk_out=None):
+def _fused_path(
+    x, cu_seqlens, ckpt=None, write_pre=True, k_adj_out=None, kk_out=None, want_corr=False
+):
     positions, offsets = ckpt if ckpt is not None else (None, None)
-    o, ht, hc, k_adj, kk = rwkv7_kk_recurrent_fused(
+    o, ht, hc, k_adj, kk, corr = rwkv7_kk_recurrent_fused(
         x["r"].unsqueeze(0),
         x["w"].unsqueeze(0),
         x["k"].unsqueeze(0),
@@ -87,6 +90,7 @@ def _fused_path(x, cu_seqlens, ckpt=None, write_pre=True, k_adj_out=None, kk_out
         x["a"].unsqueeze(0),
         x["k_k"],
         x["k_a"],
+        r_k=x["r_k"] if want_corr else None,
         initial_state=_initial_state(x, cu_seqlens),
         output_final_state=True,
         cu_seqlens=cu_seqlens,
@@ -97,7 +101,7 @@ def _fused_path(x, cu_seqlens, ckpt=None, write_pre=True, k_adj_out=None, kk_out
         k_adj_out=k_adj_out,
         kk_out=kk_out,
     )
-    return k_adj.squeeze(0), kk.squeeze(0), o, ht, hc
+    return k_adj.squeeze(0), kk.squeeze(0), o, ht, hc, corr
 
 
 class TestKKRecurrentFusedParity(unittest.TestCase):
@@ -110,7 +114,7 @@ class TestKKRecurrentFusedParity(unittest.TestCase):
 
     def _assert_identical(self, x, cu_seqlens, ckpt=None):
         base = _two_kernel_path(x, cu_seqlens, ckpt)
-        fused = _fused_path(x, cu_seqlens, ckpt)
+        fused = _fused_path(x, cu_seqlens, ckpt)[:5]
         names = ("k_adj", "kk", "output", "final_state", "checkpoint_states")
         for name, expected, actual in zip(names, base, fused):
             with self.subTest(tensor=name):
@@ -125,6 +129,50 @@ class TestKKRecurrentFusedParity(unittest.TestCase):
                     f"{(expected.float() - actual.float()).abs().max().item()}",
                 )
 
+
+    def test_correction_scale_feeds_the_epilogue_exactly(self):
+        """``corr_scale`` from the scan must reproduce the epilogue's own sum.
+
+        The epilogue only uses ``r``/``k`` for ``sum(r * k * r_k)``; when the
+        scan hands that scalar over, the whole epilogue output has to stay
+        bit-identical, otherwise the prefill would change the last bits of every
+        logit.
+        """
+        from vllm_ascend.models.rwkv7 import select_epilogue_rows
+        from vllm_ascend.ops.triton.fla.rwkv7_epilogue import (
+            rwkv7_lnx_rkvres_xg,
+            rwkv7_lnx_rkvres_xg_with_corr,
+        )
+
+        T, H, D, V = 64, 40, 64, 64
+        cu = torch.tensor([0, T], device="npu", dtype=torch.int32)
+        x = _inputs(T, H, D, V)
+        k_adj, kk, o, ht, hc, corr = _fused_path(x, cu, want_corr=True)
+        self.assertIsNotNone(corr)
+        self.assertEqual(corr.numel(), T * H)
+
+        nw = torch.randn(H * V, device="npu", dtype=torch.float32)
+        nb = torch.randn(H * V, device="npu", dtype=torch.float32)
+        gate = torch.randn(T, H * V, device="npu", dtype=torch.float32)
+        v = x["v"]
+        eps = 1e-6
+
+        # The two-buffer path picks its row tiling from the shape; the corr
+        # path is handed the same value so both tile identically.  (Matching
+        # the compiler's contraction needs the scalar-row kernel: the row-tiled
+        # variant moves the last fp32 bit on a handful of rows.)
+        rows = select_epilogue_rows(T, H)
+        expected = rwkv7_lnx_rkvres_xg(
+            o.squeeze(0), x["r"].float(), k_adj, v, x["r_k"], nw, nb, gate,
+            eps=eps, output_dtype=torch.bfloat16, rows=rows,
+        )
+        for corr_rows in (rows, 8):
+            with self.subTest(rows=corr_rows):
+                actual = rwkv7_lnx_rkvres_xg_with_corr(
+                    o.squeeze(0), v, corr, nw, nb, gate,
+                    eps=eps, output_dtype=torch.bfloat16, rows=corr_rows,
+                )
+                self.assertTrue(torch.equal(expected, actual))
 
     def test_single_sequence(self):
         T, H, D, V = 128, 40, 64, 64
@@ -194,7 +242,7 @@ class TestKKRecurrentFusedParity(unittest.TestCase):
 
         k_adj = torch.full((1, T, H, D), -7.0, device="npu", dtype=torch.float32)
         kk = torch.full((1, T, H, D), -7.0, device="npu", dtype=torch.float32)
-        _, _, fo, fht, _ = _fused_path(
+        _, _, fo, fht, _, _ = _fused_path(
             x, cu, write_pre=False, k_adj_out=k_adj, kk_out=kk
         )
         self.assertTrue(torch.equal(o, fo))
@@ -204,7 +252,7 @@ class TestKKRecurrentFusedParity(unittest.TestCase):
         self.assertEqual(int((kk == -7.0).sum().item()), kk.numel())
 
         # ... and with write_pre=True they carry exactly the two-kernel outputs.
-        fk, fkk, fo, fht, _ = _fused_path(
+        fk, fkk, fo, fht, _, _ = _fused_path(
             x, cu, write_pre=True, k_adj_out=k_adj, kk_out=kk
         )
         self.assertTrue(torch.equal(fk, k_adj_ref))

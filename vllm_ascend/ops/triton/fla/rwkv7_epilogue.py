@@ -198,6 +198,141 @@ def rwkv7_lnx_rkvres_xg_2d_kernel(
         tl.store(out + gate_base, (y * g_vals).to(out.dtype.element_ty))
 
 
+@triton.jit(do_not_specialize=["eps"])
+def rwkv7_lnx_rkvres_xg_corr_fwd_kernel(
+    recurrent_output,
+    v,
+    corr_scale,
+    weight,
+    bias,
+    g,
+    out,
+    row_start,
+    chunk_rows,
+    num_heads,
+    head_v_dim,
+    eps,
+    ROWS: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Scalar-row epilogue fed a precomputed recurrent-correction scale.
+
+    ``correction_scale = sum(r * k * r_k)`` is one scalar per token-head row and
+    only its product with ``v`` reaches the output, so a caller that already had
+    ``r`` and ``k`` in registers -- the fused prefill scan does -- can hand the
+    scale over and skip streaming both fp32 ``[T, H, K]`` buffers through this
+    kernel.
+
+    The loop/expression structure is deliberately the scalar-row one of
+    ``rwkv7_lnx_rkvres_xg_fwd_kernel`` rather than the row-grouped tile form: the
+    last fp32 bit before the output cast depends on how the compiler contracts
+    ``centered * rstd * weight + bias + corr * v``, and matching the kernel the
+    two-buffer path runs is what keeps this a bit-exact rewrite.
+    """
+    pid = tl.program_id(0)
+    v_offsets = tl.arange(0, BLOCK_V)
+    mask_v = v_offsets < head_v_dim
+
+    row_base = row_start + pid * ROWS
+    chunk_end = row_start + chunk_rows
+
+    for i in tl.static_range(0, ROWS):
+        row_head = (row_base + i).to(tl.int64)
+        valid_row = row_head < chunk_end
+        head_idx = row_head % num_heads
+        token_idx = row_head // num_heads
+
+        value_base = row_head * head_v_dim
+        gate_base = token_idx * num_heads * head_v_dim + head_idx * head_v_dim
+        affine_base = head_idx * head_v_dim
+
+        row_mask_v = valid_row & mask_v
+
+        x_vals = tl.load(
+            recurrent_output + value_base + v_offsets,
+            mask=row_mask_v,
+            other=0.0,
+        ).to(tl.float32)
+        mean = tl.sum(x_vals, axis=0) / head_v_dim
+        centered = tl.where(mask_v, x_vals - mean, 0.0)
+        var = tl.sum(centered * centered, axis=0) / head_v_dim
+        rstd = tl.rsqrt(var + eps)
+
+        correction_scale = tl.load(
+            corr_scale + row_head, mask=valid_row, other=0.0
+        ).to(tl.float32)
+
+        v_vals = tl.load(v + value_base + v_offsets, mask=row_mask_v, other=0).to(tl.float32)
+        weight_vals = tl.load(weight + affine_base + v_offsets, mask=row_mask_v, other=0).to(tl.float32)
+        bias_vals = tl.load(bias + affine_base + v_offsets, mask=row_mask_v, other=0).to(tl.float32)
+        g_vals = tl.load(g + gate_base + v_offsets, mask=row_mask_v, other=0).to(tl.float32)
+
+        y = centered * rstd * weight_vals + bias_vals + correction_scale * v_vals
+        tl.store(
+            out + gate_base + v_offsets,
+            (y * g_vals).to(out.dtype.element_ty),
+            mask=row_mask_v,
+        )
+
+
+def rwkv7_lnx_rkvres_xg_with_corr(
+    recurrent_output: torch.Tensor,
+    v: torch.Tensor,
+    corr_scale: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    g: torch.Tensor,
+    *,
+    eps: float,
+    output_dtype: torch.dtype | None = None,
+    rows: int | None = None,
+) -> torch.Tensor:
+    """Epilogue variant that consumes ``corr_scale`` instead of ``r``/``k``.
+
+    ``rows`` must be the same value the two-buffer path passes, so both forms
+    tile the rows identically; ``corr_scale`` is the flat
+    ``[num_tokens * num_heads]`` fp32 buffer the fused prefill scan writes.
+    """
+    num_tokens, num_heads, head_v_dim = recurrent_output.shape
+    total_rows = num_tokens * num_heads
+    effective_rows = 1 if rows is None else rows
+    if output_dtype is None:
+        output_dtype = g.dtype
+    if effective_rows not in (1, 2, 4, 8, 16):
+        raise ValueError(f"`rows` must be one of 1, 2, 4, 8, or 16, got {effective_rows}.")
+    block_v = _next_pow2_cached(head_v_dim)
+    if block_v > 1024:
+        raise ValueError(f"head_v_dim too large for the corr epilogue: {head_v_dim}.")
+    out = torch.empty(
+        (num_tokens, num_heads * head_v_dim), device=g.device, dtype=output_dtype
+    )
+    init_device_properties_triton()
+    grid_rows = triton.cdiv(total_rows, effective_rows)
+    grid = (min(grid_rows, MAX_GRID_DIM),)
+    fast_launch(
+        rwkv7_lnx_rkvres_xg_corr_fwd_kernel,
+        grid,
+        (
+            recurrent_output,
+            v,
+            corr_scale,
+            weight,
+            bias,
+            g,
+            out,
+            0,
+            total_rows,
+            num_heads,
+            head_v_dim,
+            eps,
+            effective_rows,
+            block_v,
+        ),
+        num_warps=4,
+    )
+    return out
+
+
 @lru_cache(maxsize=512)
 def _next_pow2_cached(value: int) -> int:
     return triton.next_power_of_2(value)
