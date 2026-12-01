@@ -21,6 +21,10 @@ from vllm_ascend.ops.triton.fla.rwkv7_kk_pre import (
     rwkv7_kk_pre,
     rwkv7_kk_pre_reference,
 )
+from vllm_ascend.ops.triton.fla.rwkv7_kk_recurrent import (
+    rwkv7_kk_recurrent_fused,
+    rwkv7_kk_recurrent_matches_kk_pre,
+)
 from vllm_ascend.ops.triton.fla.rwkv7_mix6 import (
     rwkv7_mix6,
     rwkv7_mix6_reference,

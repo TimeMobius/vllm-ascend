@@ -74,6 +74,8 @@ def _get_ascend_ops():
                 rwkv7_cast4,
                 rwkv7_gates,
                 rwkv7_kk_pre,
+                rwkv7_kk_recurrent_fused,
+                rwkv7_kk_recurrent_matches_kk_pre,
                 rwkv7_lnx_rkvres_xg,
                 rwkv7_lnx_rkvres_xg_reference,
                 rwkv7_mix6,
@@ -94,6 +96,10 @@ def _get_ascend_ops():
                     ),
                     "rwkv7_mix6": staticmethod(rwkv7_mix6),
                     "rwkv7_kk_pre": staticmethod(rwkv7_kk_pre),
+                    "rwkv7_kk_recurrent_fused": staticmethod(rwkv7_kk_recurrent_fused),
+                    "rwkv7_kk_recurrent_matches_kk_pre": staticmethod(
+                        rwkv7_kk_recurrent_matches_kk_pre
+                    ),
                     "rwkv7_cast4": staticmethod(rwkv7_cast4),
                     "rwkv7_gates": staticmethod(rwkv7_gates),
                     "HAS_TRITON": True,
@@ -109,6 +115,8 @@ def _get_ascend_ops():
                     "rwkv7_lnx_rkvres_xg_reference": None,
                     "rwkv7_mix6": None,
                     "rwkv7_kk_pre": None,
+                    "rwkv7_kk_recurrent_fused": None,
+                    "rwkv7_kk_recurrent_matches_kk_pre": None,
                     "rwkv7_cast4": None,
                     "rwkv7_gates": None,
                     "HAS_TRITON": False,
@@ -327,6 +335,53 @@ def _can_use_kk_pre_kernel(
     # dominated. Decode now replays a captured graph, where an extra node costs
     # ~0.02 us, while the fused kernel replaces several elementwise launches --
     # so the fused path wins at every batch size.
+    return True
+
+
+def _can_use_kk_recurrent_kernel(
+    k: torch.Tensor,
+    a: torch.Tensor,
+    v: torch.Tensor,
+    k_k: torch.Tensor,
+    k_a: torch.Tensor,
+) -> bool:
+    """Check if ``rwkv7_kk_recurrent_fused`` can run on these prefill inputs.
+
+    The fused scan takes over the ``rwkv7_kk_pre`` work, so it is gated by the
+    same ``kk_pre`` switch; on top of that it needs the shapes the prefill
+    epilogue reads (``k``/``a`` per-head 64 lanes, fp32 ``v``).
+    """
+    if (
+        envs_ascend.VLLM_ASCEND_RWKV7_DISABLE_TRITON
+        or not _RWKV7_CONFIG.operator_enabled("kk_pre")
+    ):
+        return False
+    ops = _get_ascend_ops()
+    if not ops.HAS_TRITON or ops.rwkv7_kk_recurrent_fused is None:
+        return False
+    if not _is_npu_available():
+        return False
+    if k.device.type != "npu" or k.numel() == 0:
+        return False
+    if k.ndim != 3 or k.shape != a.shape:
+        return False
+    if v.ndim != 3 or v.device.type != "npu" or v.dtype != torch.float32:
+        return False
+    if v.shape[0] != k.shape[0] or v.shape[1] != k.shape[1]:
+        return False
+    if k_k.ndim != 2 or k_k.shape != k.shape[1:] or k_k.shape != k_a.shape:
+        return False
+    if k.dtype not in (torch.bfloat16, torch.float32) or a.dtype != k.dtype:
+        return False
+    if not all(t.is_contiguous() for t in (k, a, v, k_k, k_a)):
+        return False
+    # Bit-exactness contract: only fuse where ``rwkv7_kk_pre`` runs its legacy
+    # one-row kernel, whose 64-lane reduction order this scan reproduces.  Its
+    # token-head tiled variant (D=64 with 8/16/32/64 heads) lowers the same sum
+    # with a different tree and would move the last bit of kk, so those shapes
+    # keep the two-kernel form.
+    if not ops.rwkv7_kk_recurrent_matches_kk_pre(k.shape[0], k.shape[1], k.shape[2]):
+        return False
     return True
 
 
@@ -1007,21 +1062,33 @@ def _patch_recurrent_inputs():
         local_k_a_2d = _k_a_fp32  # [H, K]
 
         if _can_use_kk_pre_kernel(k, local_k_k_2d, a, local_k_a_2d):
-            try:
-                k_adj, kk = ops.rwkv7_kk_pre(
-                    k=k,
-                    k_k=local_k_k_2d,
-                    a=a,
-                    k_a=local_k_a_2d,
-                )
+            if (
+                bf16_prefill
+                and getattr(self, "_ascend_kk_fused_scope", False)
+                and _can_use_kk_recurrent_kernel(k, a, v, local_k_k_2d, local_k_a_2d)
+            ):
+                # Fused prefill: the recurrent scan normalises the raw key
+                # in-register and materialises k_adj as a side output, so the
+                # standalone launch and its fp32 round trip disappear.  A None
+                # kk is the marker the prefill entrypoints dispatch on.
+                kk = None
                 dispatch_hit(DispatchKind.KK_PRE)
-                k = k_adj
-            except Exception:
-                dispatch_fallback(DispatchKind.KK_PRE, "kernel_exception")
-                kk = torch.nn.functional.normalize(
-                    k * _k_k_fp32, dim=-1, p=2.0
-                )
-                k = k * (1 + (a - 1) * _k_a_fp32)
+            else:
+                try:
+                    k_adj, kk = ops.rwkv7_kk_pre(
+                        k=k,
+                        k_k=local_k_k_2d,
+                        a=a,
+                        k_a=local_k_a_2d,
+                    )
+                    dispatch_hit(DispatchKind.KK_PRE)
+                    k = k_adj
+                except Exception:
+                    dispatch_fallback(DispatchKind.KK_PRE, "kernel_exception")
+                    kk = torch.nn.functional.normalize(
+                        k * _k_k_fp32, dim=-1, p=2.0
+                    )
+                    k = k * (1 + (a - 1) * _k_a_fp32)
         else:
             dispatch_fallback(DispatchKind.KK_PRE, "guard_false")
             kk = torch.nn.functional.normalize(
@@ -1258,6 +1325,272 @@ def _apply_stable_prefill_plan(
         query_start_loc,
         has_initial_state,
     )
+
+
+def _patch_prefill_kk_recurrent():
+    """Fold ``kk_pre`` into the prefill recurrent scan (one launch per layer).
+
+    When the projection runs in prefill mode it hands the *raw* key back with
+    ``kk=None`` (see ``_project_recurrent_inputs``): the fused kernel normalises
+    it in-register, drives the scan from the same fp32 values and returns the
+    ``k_adj`` buffer the epilogue consumes, which is bit-identical to what the
+    standalone ``rwkv7_kk_pre`` used to write.  Every other path (decode, eager,
+    non-64-lane shapes) keeps ``kk`` materialised and runs the two-kernel form
+    unchanged.
+
+    Both entrypoints are replaced rather than wrapped because the recurrent call
+    sits in the middle of a fixed sequence of shift-state / projection / epilogue
+    steps; the bodies below are the originals with only that call swapped.
+    """
+    ops = _get_ascend_ops()
+    if not ops.HAS_TRITON or ops.rwkv7_kk_recurrent_fused is None:
+        return
+
+    try:
+        rwkv7_module = importlib.import_module("vllm_ascend.models.rwkv7")
+        RWKV7Attention = rwkv7_module.RWKV7Attention
+    except ImportError:
+        return
+
+    if getattr(RWKV7Attention, "_ASCEND_KK_RECURRENT_PATCHED", False):
+        return
+
+    token_shift_with_cache = rwkv7_module.token_shift_with_cache
+    token_shift_with_cache_varlen = rwkv7_module.token_shift_with_cache_varlen
+    fused_recurrent_rwkv7 = rwkv7_module.fused_recurrent_rwkv7
+    prefill_recurrent = rwkv7_module._rwkv7_prefill_recurrent
+
+    def _fused_scan(self, r, w, k, v, a, **kwargs):
+        return ops.rwkv7_kk_recurrent_fused(
+            r.unsqueeze(0),
+            w.unsqueeze(0),
+            k.unsqueeze(0),
+            v.unsqueeze(0),
+            a.unsqueeze(0),
+            self._ascend_k_k_fp32,
+            self._ascend_k_a_fp32,
+            **kwargs,
+        )
+
+    def _forward_prefill_cache_all_ascend(
+        self,
+        hidden_states: torch.Tensor,
+        block_boundary_positions: torch.Tensor,
+        cached_shift_state: torch.Tensor | None,
+        recurrent_state: torch.Tensor | None,
+        v_first: torch.Tensor | None,
+    ):
+        delta, final_shift_state = token_shift_with_cache(
+            hidden_states, cached_shift_state
+        )
+        r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
+            hidden_states, delta, v_first
+        )
+        initial_state = (
+            None
+            if recurrent_state is None
+            else recurrent_state.unsqueeze(0).to(torch.float32)
+        )
+        checkpoint_offsets = block_boundary_positions.new_tensor(
+            [0, block_boundary_positions.numel()]
+        )
+        if kk is None:
+            recurrent_output, final_recurrent_state, checkpoint_states, k, _ = (
+                _fused_scan(
+                self,
+                r,
+                w,
+                k,
+                v,
+                a,
+                initial_state=initial_state,
+                output_final_state=True,
+                checkpoint_positions=block_boundary_positions,
+                checkpoint_offsets=checkpoint_offsets,
+                    output_checkpoint_states=True,
+                )
+            )
+            k = k.squeeze(0)
+        else:
+            recurrent_output, final_recurrent_state, checkpoint_states = (
+                fused_recurrent_rwkv7(
+                    r.unsqueeze(0),
+                    w.unsqueeze(0),
+                    k.unsqueeze(0),
+                    v.unsqueeze(0),
+                    kk.unsqueeze(0),
+                    a.unsqueeze(0),
+                    initial_state=initial_state,
+                    output_final_state=True,
+                    checkpoint_positions=block_boundary_positions,
+                    checkpoint_offsets=checkpoint_offsets,
+                    output_checkpoint_states=True,
+                )
+            )
+        assert final_recurrent_state is not None
+        assert checkpoint_states is not None
+        output = self._finalize_attention_output(
+            recurrent_output.squeeze(0), r, k, v, g, hidden_states.dtype
+        )
+        return (
+            output,
+            final_shift_state,
+            final_recurrent_state.squeeze(0),
+            v_first_out,
+            checkpoint_states,
+        )
+
+    def _forward_prefill_batch_cache_all_ascend(
+        self,
+        hidden_states: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        checkpoint_positions: torch.Tensor,
+        checkpoint_offsets: torch.Tensor,
+        cached_shift_state: torch.Tensor | None,
+        recurrent_state: torch.Tensor | None,
+        v_first: torch.Tensor | None,
+    ):
+        delta, final_shift_state = token_shift_with_cache_varlen(
+            hidden_states, query_start_loc, cached_shift_state
+        )
+        r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
+            hidden_states, delta, v_first
+        )
+        initial_state = (
+            None if recurrent_state is None else recurrent_state.to(torch.float32)
+        )
+        if kk is None:
+            recurrent_output, final_recurrent_state, checkpoint_states, k, _ = (
+                _fused_scan(
+                self,
+                r,
+                w,
+                k,
+                v,
+                a,
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=query_start_loc,
+                checkpoint_positions=checkpoint_positions,
+                checkpoint_offsets=checkpoint_offsets,
+                    output_checkpoint_states=checkpoint_positions is not None,
+                )
+            )
+            k = k.squeeze(0)
+        else:
+            recurrent_output, final_recurrent_state, checkpoint_states = (
+                prefill_recurrent(
+                    r,
+                    w,
+                    k,
+                    v,
+                    kk,
+                    a,
+                    query_start_loc,
+                    recurrent_state,
+                    checkpoint_positions=checkpoint_positions,
+                    checkpoint_offsets=checkpoint_offsets,
+                )
+            )
+        assert final_recurrent_state is not None
+        assert checkpoint_states is not None
+        output = self._finalize_attention_output(
+            recurrent_output.squeeze(0), r, k, v, g, hidden_states.dtype
+        )
+        return (
+            output,
+            final_shift_state,
+            final_recurrent_state,
+            v_first_out,
+            checkpoint_states,
+        )
+
+    def _forward_prefill_batch_ascend(
+        self,
+        hidden_states: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        cached_shift_state: torch.Tensor | None,
+        recurrent_state: torch.Tensor | None,
+        v_first: torch.Tensor | None,
+    ):
+        delta, final_shift_state = token_shift_with_cache_varlen(
+            hidden_states, query_start_loc, cached_shift_state
+        )
+        r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
+            hidden_states, delta, v_first
+        )
+        if kk is None:
+            recurrent_output, final_recurrent_state, _, k, _ = _fused_scan(
+                self,
+                r,
+                w,
+                k,
+                v,
+                a,
+                initial_state=(
+                    None if recurrent_state is None else recurrent_state.to(torch.float32)
+                ),
+                output_final_state=True,
+                cu_seqlens=query_start_loc,
+            )
+            recurrent_output = recurrent_output.squeeze(0)
+            k = k.squeeze(0)
+        else:
+            recurrent_output, final_recurrent_state, _ = prefill_recurrent(
+                r,
+                w,
+                k,
+                v,
+                kk,
+                a,
+                query_start_loc,
+                recurrent_state,
+            )
+        output = self._finalize_attention_output(
+            recurrent_output, r, k, v, g, hidden_states.dtype
+        )
+        return output, final_shift_state, final_recurrent_state, v_first_out
+
+    def _with_prefill_scope(fn):
+        """Keep the prefill dtype scope that ``_patch_prefill_entrypoints`` applies.
+
+        These replacements *are* the prefill entrypoints, so they have to tag
+        the call themselves: without the flag the projection takes the fp32
+        fallback path and materialises ``kk``, i.e. the fusion would silently
+        never engage.  The marker keeps the other patch from double-wrapping.
+
+        ``_ascend_kk_fused_scope`` is the second half of the contract: the
+        projection only leaves ``kk`` unmaterialised for a caller that promises
+        to run the fused scan with the raw key.  An unpatched prefill entrypoint
+        (there are several, and the eager batched one is easy to miss) then keeps
+        the two-kernel form instead of receiving a ``None`` it cannot scan.
+        """
+
+        def scoped(self, *args, **kwargs):
+            previous_dtype = getattr(self, "_ascend_bf16_prefill", False)
+            previous_scope = getattr(self, "_ascend_kk_fused_scope", False)
+            self._ascend_bf16_prefill = True
+            self._ascend_kk_fused_scope = True
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                self._ascend_bf16_prefill = previous_dtype
+                self._ascend_kk_fused_scope = previous_scope
+
+        scoped._ascend_dtype_scoped = True
+        scoped.__name__ = fn.__name__
+        return scoped
+
+    RWKV7Attention.forward_prefill_cache_all = _with_prefill_scope(
+        _forward_prefill_cache_all_ascend
+    )
+    RWKV7Attention.forward_prefill_batch_cache_all = _with_prefill_scope(
+        _forward_prefill_batch_cache_all_ascend
+    )
+    RWKV7Attention.forward_prefill_batch = _with_prefill_scope(
+        _forward_prefill_batch_ascend
+    )
+    RWKV7Attention._ASCEND_KK_RECURRENT_PATCHED = True
 
 
 def _patch_linear_attention_metadata():
@@ -1823,6 +2156,7 @@ def apply_patch():
     _patch_recurrent_inputs()
     _patch_lora_forward()
     _patch_prefill_entrypoints()
+    _patch_prefill_kk_recurrent()
     _patch_linear_attention_metadata()
     _patch_decode_fused_epilogue()
 
