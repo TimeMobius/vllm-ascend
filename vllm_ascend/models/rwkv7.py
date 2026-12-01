@@ -137,10 +137,12 @@ LOG_DECAY_SCALE = -0.6065306597126334
 def _resolve_runtime_state_dtype() -> torch.dtype:
     """State dtype for the three RWKV7 mamba states.
 
-    fp32 (default) is the upstream-exact layout. bf16 is an opt-in bandwidth
-    experiment: the recurrent state is read and written on every decode step
-    (5.37 GB/step at B=128), so halving the element size halves that traffic.
-    The kernels accumulate in fp32 either way; only the stored row is rounded.
+    fp32 (default) is the upstream-exact layout. bf16 is an opt-in memory
+    feature: it halves the mamba state allocation (2x KV-cache capacity) and
+    keeps the 5.37 GB/step of state traffic at half the bytes.  Measured, the
+    decode-latency effect is only ~-2 % because the recurrent kernel is not
+    HBM-bound.  The kernels accumulate in fp32 either way; only the stored row
+    is rounded.
     """
     choice = str(envs.VLLM_ASCEND_RWKV7_STATE_DTYPE).strip().lower()
     if choice in ("", "fp32", "float32"):
