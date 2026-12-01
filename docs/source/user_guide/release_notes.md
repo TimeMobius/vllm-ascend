@@ -1,5 +1,12 @@
 # Release Notes
 
+## Unreleased
+
+### Features
+
+- Added `VLLM_ASCEND_RWKV7_STATE_DTYPE` (category: config) to store the three RWKV7 mamba states in `bf16` instead of the default `fp32`. The decode kernels still accumulate in fp32 and only round the stored row; `bf16` halves the state memory (2x mamba KV-cache capacity) with a ~3% decode-latency change and no measurable quality change (teacher-forced top-1 99.89 %, KL 5e-5 nats, prefix-cache cold-vs-hit still bit-identical).
+- Added `VLLM_ASCEND_RWKV7_SHIFT_CACHE_DIRECT` (category: config) for RWKV7 decode: the token-shift delta / cmix kernels read the shift-state rows from the mamba cache by slot id, removing one gather launch and two temporary round trips per layer. Default `0` keeps the gather path; `1` is bit-identical (same dtype rounding).
+
 ## v0.32.0rc1 - 2026.11.10
 
 This is the first release candidate of vLLM Ascend v0.32.0, aligned with upstream vLLM v0.32.0. This release introduces support for **MiniMax-M3.1-Flash** and **Qwen3.8-Flash-Next**, and adds optimizations for **DeepSeek V4.1-Flash** and **GLM-5.3-Flash**. It also improves context parallelism, speculative decoding, and KV Cache management. The hardware and deployment scope below summarizes the configurations documented in each model guide; it does not claim validation for other model and hardware combinations. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/latest/) to get started.
