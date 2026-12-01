@@ -5,7 +5,6 @@
 import os
 import re
 from collections.abc import Iterable
-from dataclasses import replace
 from itertools import islice
 from math import log2
 from typing import Final
@@ -473,6 +472,51 @@ def _rwkv7_recurrent_scan_varlen(
         final_states.append(seq_final_state)
 
     return torch.cat(outputs, dim=0), torch.stack(final_states, dim=0)
+
+
+def _rwkv7_prefill_recurrent(
+    r: torch.Tensor,
+    w: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    kk: torch.Tensor,
+    a: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    checkpoint_positions: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Run a prefill recurrence through the single shared implementation.
+
+    A prefix-cache hit recomputes only the tail chunk of a prompt, so the
+    numbers a chunk produces for a token position must not depend on which
+    prefill entrypoint ran it. Every prefill therefore goes through the same
+    Triton scan; the pure-torch scan stays as the non-NPU fallback so CPU
+    paths keep their reference implementation.
+    """
+    if r.device.type != "npu" or r.numel() == 0:
+        output, final_state = _rwkv7_recurrent_scan_varlen(
+            r, w, k, v, kk, a, query_start_loc, initial_state
+        )
+        return output, final_state, None
+    output, final_state, checkpoints = fused_recurrent_rwkv7(
+        r.unsqueeze(0),
+        w.unsqueeze(0),
+        k.unsqueeze(0),
+        v.unsqueeze(0),
+        kk.unsqueeze(0),
+        a.unsqueeze(0),
+        initial_state=(
+            None if initial_state is None else initial_state.to(torch.float32)
+        ),
+        output_final_state=True,
+        cu_seqlens=query_start_loc,
+        checkpoint_positions=checkpoint_positions,
+        checkpoint_offsets=checkpoint_offsets,
+        output_checkpoint_states=checkpoint_positions is not None,
+    )
+    assert final_state is not None
+    return output.squeeze(0), final_state, checkpoints
 
 
 def _rwkv7_cache_all_boundary_positions(
@@ -1185,23 +1229,17 @@ class RWKV7Attention(nn.Module):
             hidden_states, delta, v_first
         )
         recurrent_output, final_recurrent_state, checkpoint_states = (
-            fused_recurrent_rwkv7(
-                r.unsqueeze(0),
-                w.unsqueeze(0),
-                k.unsqueeze(0),
-                v.unsqueeze(0),
-                kk.unsqueeze(0),
-                a.unsqueeze(0),
-                initial_state=(
-                    None
-                    if recurrent_state is None
-                    else recurrent_state.to(torch.float32)
-                ),
-                output_final_state=True,
-                cu_seqlens=query_start_loc,
+            _rwkv7_prefill_recurrent(
+                r,
+                w,
+                k,
+                v,
+                kk,
+                a,
+                query_start_loc,
+                recurrent_state,
                 checkpoint_positions=checkpoint_positions,
                 checkpoint_offsets=checkpoint_offsets,
-                output_checkpoint_states=True,
             )
         )
         assert final_recurrent_state is not None
@@ -1380,7 +1418,7 @@ class RWKV7Attention(nn.Module):
             v_first,
         )
 
-        recurrent_output, final_recurrent_state = _rwkv7_recurrent_scan_varlen(
+        recurrent_output, final_recurrent_state, _ = _rwkv7_prefill_recurrent(
             r,
             w,
             k,
@@ -1506,24 +1544,24 @@ class RWKV7Block(nn.Module, MambaBase):
         spec = super().get_kv_cache_spec(vllm_config)
         if not isinstance(spec, MambaSpec):
             return spec
-        if self.cache_config is None or not self.cache_config.enable_prefix_caching:
-            return spec
-        if self.cache_config.mamba_cache_mode != "align":
-            return spec
-        # Advertise one internal prefill checkpoint so the scheduler keeps a
-        # prompt longer than one mamba block in a single forward instead of
-        # splitting it at the last block boundary. `_forward_runtime` exports
-        # the boundary state from inside that forward. The offset must stay on
-        # a mamba block boundary because slot `p` holds the state after
-        # exactly `(p + 1) * block_size` tokens, so align the checkpoint to the
-        # block size rather than the (possibly finer) hash grid.
-        mamba_block_size = self.cache_config.mamba_block_size
-        assert mamba_block_size is not None
-        return replace(
-            spec,
-            num_prefill_checkpoint_blocks=1,
-            prefill_checkpoint_alignment=mamba_block_size,
-        )
+        # Do not advertise an internal prefill checkpoint block.
+        #
+        # Advertising one keeps a cold prompt in a single forward and exports
+        # the reusable boundary state from inside it. A later prefix-cache hit
+        # then recomputes only the prompt's tail, i.e. the same tokens in a
+        # much narrower chunk, and the two chunk widths do not round the same
+        # way: the bf16 projections are row-count sensitive (a narrower matmul
+        # re-tiles its K reduction), so every block starts from a state that
+        # differs in the last bits. Thirty-two recurrent layers amplify that to
+        # a visible shift in the first-token logprobs (and to a different greedy
+        # continuation), which is exactly the cache-hit/recompute mismatch.
+        #
+        # Without the advertisement the scheduler performs its own align-mode
+        # split at the reusable block boundary, so the cold pass computes the
+        # tail in a chunk of the same width as the hit does -- and the hit
+        # reproduces the cold result bit for bit. The split costs one extra
+        # forward for the prompt's last (at most one block wide) chunk.
+        return spec
 
     def _run_sequence(
         self,

@@ -1466,6 +1466,15 @@ def refresh_block_size(vllm_config):
         # logic rather than the generic platform default.
         return
 
+    if model_config.is_attention_free:
+        # Attention-free stacks (RWKV7 and friends) have no attention pages to
+        # amortize: their scheduler block is the Mamba state page the cache
+        # planner derives from the state size. Forcing 128 tokens here leaves
+        # the scheduler's block size -- and therefore every align-mode prefill
+        # split computed from it -- out of step with the worker's cache
+        # layout, which collapses the reusable Mamba boundary to token 0.
+        return
+
     if cache_config.block_size != 128:
         if cache_config.enable_prefix_caching or scheduler_config.enable_chunked_prefill:
             logger.info("Block size is set to 128 if prefix cache or chunked prefill is enabled.")
