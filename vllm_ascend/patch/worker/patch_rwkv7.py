@@ -1728,7 +1728,13 @@ def _patch_decode_fused_epilogue():
     original = RWKV7Attention.forward_decode_batch_with_cache
 
     def forward_decode_batch_with_cache(
-        self, hidden_states, recurrent_cache, slot_ids, cached_shift_state, v_first
+        self,
+        hidden_states,
+        recurrent_cache,
+        slot_ids,
+        cached_shift_state,
+        v_first,
+        has_initial_state=None,
     ):
         # Reuse the branch's fused shift-delta kernel instead of the plain
         # cast+sub the champion tree used; same arithmetic, one fewer launch.
@@ -1763,6 +1769,8 @@ def _patch_decode_fused_epilogue():
                     g,
                     self.g_norm.eps,
                     hidden_states.dtype,
+                    False,
+                    has_initial_state,
                 )
             except Exception:
                 dispatch_fallback(DispatchKind.EPILOGUE, "fused_kernel_exception")

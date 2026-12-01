@@ -1758,6 +1758,7 @@ class RWKV7Block(nn.Module, MambaBase):
         ffn_shift_state: torch.Tensor,
         recurrent_cache: torch.Tensor,
         slot_ids: torch.Tensor,
+        has_initial_state: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         residual = hidden_states
         if self.pre_norm is not None:
@@ -1780,6 +1781,7 @@ class RWKV7Block(nn.Module, MambaBase):
             slot_ids,
             attn_shift_state,
             v_first,
+            has_initial_state,
         )
         if _rwkv7_norm is None:
             hidden_states = residual + attn_out
@@ -2044,10 +2046,19 @@ class RWKV7Block(nn.Module, MambaBase):
                 and decode_slot_ids.numel() == attn_metadata.num_decode_tokens
             )
             if can_use_cache_recurrent:
-                _all_init = decode_slot_ids.new_ones(decode_slot_ids.shape, dtype=torch.bool)
+                # A row whose request has no tokens before this step (seq_len 1)
+                # must start from zero state; it reaches the decode path when the
+                # whole prompt is a single token.
+                decode_seq_lens = attn_metadata.seq_lens[
+                    : attn_metadata.num_decode_tokens
+                ]
+                decode_has_init = decode_seq_lens > 1
                 attn_shift, ffn_shift = (
                     *gather_ssm_states_pair(
-                        self.kv_cache[0], self.kv_cache[2], decode_slot_ids, _all_init
+                        self.kv_cache[0],
+                        self.kv_cache[2],
+                        decode_slot_ids,
+                        decode_has_init,
                     ),
                 )
                 out, vf_out, attn_shift, ffn_shift = (
@@ -2060,6 +2071,7 @@ class RWKV7Block(nn.Module, MambaBase):
                         ffn_shift,
                         self.kv_cache[1],
                         decode_slot_ids,
+                        decode_has_init,
                     )
                 )
             else:

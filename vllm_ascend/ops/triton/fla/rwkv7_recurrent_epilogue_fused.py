@@ -27,6 +27,7 @@ if HAS_TRITON:
     def rwkv7_recurrent_epilogue_fused_kernel(
         cache_ptr,
         slot_ids_ptr,
+        has_init_ptr,
         w_ptr,
         kk_ptr,
         a_ptr,
@@ -66,8 +67,14 @@ if HAS_TRITON:
         out_row = out_ptr + value_base + v_offsets
 
         cache_base = cache_ptr + slot_id * SLOT_STRIDE + head_idx * D * V
+        # A request whose first step is a single token is dispatched down the
+        # decode path but has no stored state yet; masking the load makes it
+        # start from zero instead of continuing whatever the recycled row held.
+        has_init = tl.load(has_init_ptr + batch_idx).to(tl.int1)
         state = tl.load(
-            cache_base + d_offsets * V + v_offsets[None, :], mask=valid, other=0.0
+            cache_base + d_offsets * V + v_offsets[None, :],
+            mask=valid & has_init,
+            other=0.0,
         ).to(tl.float32)
         kk = tl.load(kk_ptr + scalar_base + d_offsets).to(tl.float32)
         sa = tl.sum(state * (-kk), axis=0)
@@ -128,6 +135,7 @@ def rwkv7_recurrent_epilogue_fused(
     eps: float,
     out_dtype: torch.dtype,
     fold_from_ns: bool = False,
+    has_initial_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused recurrent update + epilogue; returns ``[B, H*V]`` in ``out_dtype``.
 
@@ -135,10 +143,17 @@ def rwkv7_recurrent_epilogue_fused(
     """
     B = slot_ids.shape[0]
     _, H, D, V = recurrent_cache.shape
+    if has_initial_state is None:
+        has_initial_state = slot_ids.new_ones(slot_ids.shape, dtype=torch.bool)
+    else:
+        has_initial_state = has_initial_state.to(
+            device=slot_ids.device, dtype=torch.bool
+        )
     out = torch.empty((B, H * V), device=recurrent_cache.device, dtype=out_dtype)
     rwkv7_recurrent_epilogue_fused_kernel[(B, H)](
         recurrent_cache,
         slot_ids,
+        has_initial_state,
         w,
         kk,
         a,
