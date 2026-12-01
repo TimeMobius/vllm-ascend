@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
-"""Quality probe for the RWKV7 quantization work: fixed prompts + logprobs.
+"""Quality probe for the RWKV7 quantization work.
 
-Two modes::
+Four modes::
 
-    # collect
-    python eval_quality.py collect http://127.0.0.1:8420 xk-base out.json [--ntok 96]
-    # compare bf16 reference vs quantized run
-    python eval_quality.py compare out_bf16.json out_w8a8.json
+    # 1. greedy generation with top-k logprobs (the text samples)
+    python eval_quality.py collect http://127.0.0.1:8420 xk-base base.json
+    python eval_quality.py collect http://127.0.0.1:8422 xk-w8a8 w8a8.gen.json
 
-``collect`` stores, per prompt, the generated text plus the per-position
-top-k logprob distributions (renormalised over the top-k mass) so the compare
-step can report text agreement, token-level agreement, KL divergence and the
-max per-token logprob delta.
+    # 2. teacher-forced scoring of the *reference* continuations: both models
+    #    see the exact same token sequence, so per-position logprobs are
+    #    directly comparable (this is what the KL / dlogprob numbers use)
+    python eval_quality.py score http://127.0.0.1:8420 xk-base base.json base.score.json
+    python eval_quality.py score http://127.0.0.1:8422 xk-w8a8 base.json w8a8.score.json
+
+    # 3. text agreement (greedy) and 4. teacher-forced logprob agreement
+    python eval_quality.py textcompare base.json w8a8.gen.json
+    python eval_quality.py scorecompare base.score.json w8a8.score.json
+
+Why teacher-forced scoring: greedy generations diverge at the first near-tie
+token, and after that the two models see different contexts, so comparing
+their logprobs position-by-position in generation order is meaningless.
+``score`` feeds the bf16 continuation back into both models through
+``prompt_logprobs`` so every position is evaluated on identical context.
 """
 
 from __future__ import annotations
@@ -60,140 +70,170 @@ QA8 = [
 ]
 
 
-def request(base: str, model: str, prompt: str, ntok: int, topk: int) -> dict:
-    body = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": ntok,
-        "temperature": 0.0,
-        "logprobs": True,
-        "top_logprobs": topk,
-    }
+def _post(url: str, body: dict) -> dict:
     req = urllib.request.Request(
-        base + "/v1/chat/completions",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
+        url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
     )
-    with urllib.request.urlopen(req, timeout=600) as r:
-        d = json.load(r)
-    ch = d["choices"][0]
-    content = ch["message"]["content"] or ""
-    lp = ch.get("logprobs") or {}
-    positions = []
-    for entry in lp.get("content") or []:
-        alts = entry.get("top_logprobs") or []
-        pairs = [[a["token"], round(float(a["logprob"]), 5)] for a in alts]
-        if not pairs and entry.get("token") is not None:
-            pairs = [[entry["token"], round(float(entry["logprob"]), 5)]]
-        positions.append(pairs)
-    return {"prompt": prompt, "text": content, "positions": positions}
+    with urllib.request.urlopen(req, timeout=900) as r:
+        return json.load(r)
 
 
-def collect(base: str, model: str, out: str, ntok: int, topk: int) -> None:
+def collect(base: str, model: str, out: str, ntok: int = 96, topk: int = 20) -> None:
     rows = []
     for i, p in enumerate(PROMPTS + QA8):
-        r = request(base, model, p, ntok, topk)
-        rows.append(r)
-        print(f"[{i:02d}] {r['text'][:60]!r}", flush=True)
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": p}],
+            "max_tokens": ntok,
+            "temperature": 0.0,
+            "logprobs": True,
+            "top_logprobs": topk,
+        }
+        d = _post(base + "/v1/chat/completions", body)
+        ch = d["choices"][0]
+        content = ch["message"]["content"] or ""
+        positions = []
+        for entry in (ch.get("logprobs") or {}).get("content") or []:
+            alts = entry.get("top_logprobs") or []
+            pairs = [[a["token"], round(float(a["logprob"]), 5)] for a in alts]
+            if not pairs and entry.get("token") is not None:
+                pairs = [[entry["token"], round(float(entry["logprob"]), 5)]]
+            positions.append(pairs)
+        rows.append({"prompt": p, "text": content, "ntok": len(positions)})
+        print(f"[{i:02d}] {content[:60]!r}", flush=True)
     json.dump({"model": model, "base": base, "rows": rows}, open(out, "w"), ensure_ascii=False, indent=1)
     print(f"wrote {out} ({len(rows)} prompts)")
 
 
-def _norm(pairs):
-    m = {}
-    for tok, lp in pairs:
-        m[tok] = m.get(tok, 0.0) + math.exp(lp)
-    z = sum(m.values())
-    if z <= 0:
+def _topk_dict(entry) -> dict[int, float]:
+    """prompt_logprobs entry -> {token_id: logprob} (None entries -> {})."""
+    if not entry:
         return {}
-    return {t: v / z for t, v in m.items()}
+    out = {}
+    for tok, info in entry.items():
+        try:
+            out[int(tok)] = float(info["logprob"])
+        except (TypeError, KeyError, ValueError):
+            continue
+    return out
 
 
-def _residual_floor(topk_mass: float) -> float:
-    # Probability mass outside the reported top-k: treat it as spread uniformly
-    # over the (unknown) remainder; for KL a conservative floor of 1e-6 per
-    # unseen token keeps the estimate finite without inventing mass.
-    return max(1e-6, 1.0 - topk_mass)
+def score(base: str, model: str, ref: str, out: str, topk: int = 20) -> None:
+    ref_rows = json.load(open(ref))["rows"]
+    rows = []
+    for i, r in enumerate(ref_rows):
+        body = {
+            "model": model,
+            "prompt": r["prompt"] + r["text"],
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "prompt_logprobs": topk,
+        }
+        d = _post(base + "/v1/completions", body)
+        ch = d["choices"][0]
+        positions = [_topk_dict(e) for e in (ch.get("prompt_logprobs") or [])]
+        ntok = r.get("ntok") or len(r.get("positions") or [])
+        # the continuation occupies the last `ntok` scored positions
+        cont = positions[-ntok:] if ntok else []
+        rows.append({"prompt": r["prompt"], "text": r["text"], "ntok": ntok, "cont": cont})
+        print(f"[{i:02d}] scored {len(positions)} positions ({len(cont)} continuation)", flush=True)
+    json.dump({"model": model, "base": base, "rows": rows}, open(out, "w"), indent=1)
+    print(f"wrote {out}")
 
 
-def compare(a_path: str, b_path: str) -> None:
-    a = json.load(open(a_path))
-    b = json.load(open(b_path))
+def _norm(d: dict[int, float]) -> dict[int, float]:
+    m: dict[int, float] = {}
+    for t, lp in d.items():
+        m[t] = m.get(t, 0.0) + math.exp(lp)
+    z = sum(m.values())
+    return {t: v / z for t, v in m.items()} if z > 0 else {}
+
+
+def textcompare(ref_path: str, gen_path: str) -> None:
+    a = json.load(open(ref_path))
+    b = json.load(open(gen_path))
     ra, rb = a["rows"], b["rows"]
-    assert len(ra) == len(rb)
+    n = len(ra)
     exact = 0
-    tot_tok = 0
-    agree_tok = 0
-    prefix_same = []
-    min_len = []
-    kls = []
-    maxdiffs = []
-    first_top1 = 0
-    per_prompt = []
+    same16 = 0
+    first_div = []
+    per = []
     for i, (x, y) in enumerate(zip(ra, rb)):
-        if x["text"] == y["text"]:
-            exact += 1
-        # token-level prefix agreement using logprob token strings
-        ta = [p[0][0] for p in x["positions"] if p]
-        tb = [p[0][0] for p in y["positions"] if p]
-        n = min(len(ta), len(tb))
+        sa, sb = x["text"], y["text"]
+        eq = sa == sb
+        exact += int(eq)
         k = 0
-        while k < n and ta[k] == tb[k]:
+        while k < min(len(sa), len(sb)) and sa[k] == sb[k]:
             k += 1
-        prefix_same.append(k)
-        min_len.append(max(1, n))
-        tot_tok += n
-        agree_tok += k
-        # KL over shared top-k alphabet, only where both reported something
-        kl_prompt = []
-        md_prompt = 0.0
-        for pa, pb_ in zip(x["positions"], y["positions"]):
-            if not pa or not pb_:
+        first_div.append(k)
+        if k >= min(len(sa), len(sb), 48):
+            same16 += 1
+        per.append((i, eq, k))
+    fd = sorted(first_div)
+    print(f"reference: {a['model']}   candidate: {b['model']}   prompts: {n}")
+    print(f"exact greedy text match : {exact}/{n} = {exact / n:.1%}")
+    print(f"same first 48 chars     : {same16}/{n} = {same16 / n:.1%}")
+    print(f"first divergent char    : median {fd[n // 2]}  p90 {fd[int(n * 0.9)]}  min {fd[0]}")
+    print("per-prompt: " + " ".join(f"[{i:02d}]{'=' if eq else 'x'}{k}" for i, eq, k in per))
+
+
+def scorecompare(ref_path: str, cand_path: str) -> None:
+    a = json.load(open(ref_path))
+    b = json.load(open(cand_path))
+    ra, rb = a["rows"], b["rows"]
+    n = len(ra)
+    kl_all, maxd_all, top1_all, ntok_all, r1_all = [], [], [], [], []
+    per = []
+    for i, (x, y) in enumerate(zip(ra, rb)):
+        kls, maxds, same, tot = [], 0.0, 0, 0
+        rank1_acc = []
+        for pa, pb in zip(x["cont"], y["cont"]):
+            if not pa or not pb:
                 continue
-            da, db = _norm(pa), _norm(pb_)
+            da, db = _norm(pa), _norm(pb)
             if not da or not db:
                 continue
             keys = set(da) | set(db)
             kl = 0.0
-            pos_a = sum(da.values())
-            floor_a = _residual_floor(pos_a) / max(1, len(keys) - len(da))
             for t in keys:
-                p = da.get(t, floor_a)
-                q = db.get(t, 1e-6)
+                p = da.get(t, 1e-9)
+                q = db.get(t, 1e-9)
                 kl += p * math.log(p / q)
-            kl_prompt.append(kl)
-            la = {t: v for t, v in pa}
-            lb = {t: v for t, v in pb_}
-            for t in set(la) & set(lb):
-                md_prompt = max(md_prompt, abs(la[t] - lb[t]))
-        kls.append(sum(kl_prompt) / max(1, len(kl_prompt)))
-        maxdiffs.append(md_prompt)
-        if x["positions"] and y["positions"]:
-            if x["positions"][0][0][0] == y["positions"][0][0][0]:
-                first_top1 += 1
-        per_prompt.append((i, x["text"] == y["text"], k / max(1, n), kls[-1], md_prompt))
-
-    n = len(ra)
-    print(f"prompts: {n}")
-    print(f"exact text match      : {exact}/{n} = {exact / n:.1%}")
-    print(f"token agreement       : {agree_tok}/{tot_tok} = {agree_tok / tot_tok:.1%}")
-    print(f"mean common prefix    : {sum(prefix_same) / sum(min_len) * 100:.1f}% of min length")
-    print(f"first-token top-1     : {first_top1}/{n} = {first_top1 / n:.1%}")
-    kls_sorted = sorted(kls)
-    print(f"KL(bf16||quant) nats  : median {kls_sorted[n // 2]:.5f}  p90 {kls_sorted[int(n * 0.9)]:.5f}  max {kls_sorted[-1]:.5f}")
-    md = sorted(maxdiffs)
-    print(f"max |dlogprob|        : median {md[n // 2]:.4f}  p90 {md[int(n * 0.9)]:.4f}  max {md[-1]:.4f}")
-    print("\nper-prompt:")
-    for i, same, agree, kl, mdv in per_prompt:
-        print(f"  [{i:02d}] same={str(same):5s} tok_agree={agree:5.1%} kl={kl:.5f} maxd={mdv:.3f}")
+            kls.append(kl)
+            for t in set(pa) & set(pb):
+                maxds = max(maxds, abs(pa[t] - pb[t]))
+            ta = max(pa, key=lambda t: pa[t])  # bf16 top-1
+            tb = max(pb, key=lambda t: pb[t])
+            same += int(ta == tb)
+            tot += 1
+            rank1_acc.append(pa[ta])
+        kl_all.append(sum(kls) / max(1, len(kls)))
+        maxd_all.append(maxds)
+        top1_all.append(same)
+        ntok_all.append(tot)
+        r1_all.append(sum(rank1_acc) / max(1, len(rank1_acc)))
+        per.append((i, kl_all[-1], maxds, same, tot, r1_all[-1]))
+    ks = sorted(kl_all)
+    ds = sorted(maxd_all)
+    print(f"reference: {a['model']}   candidate: {b['model']}   prompts: {n}")
+    print(f"teacher-forced top-1 agreement : {sum(top1_all)}/{sum(ntok_all)} = {sum(top1_all) / max(1, sum(ntok_all)):.2%}")
+    print(f"KL(bf16||quant) nats/position   : median {ks[n // 2]:.5f}  p90 {ks[int(n * 0.9)]:.5f}  max {ks[-1]:.5f}")
+    print(f"max |dlogprob| per prompt       : median {ds[n // 2]:.4f}  p90 {ds[int(n * 0.9)]:.4f}  max {ds[-1]:.4f}")
+    print(f"mean bf16 logprob of ref tokens : {sum(r1_all) / n:.4f}")
+    print("\nper-prompt (prompt, kl, maxdlogp, top1, positions):")
+    for i, kl, md, s, t, r1 in per:
+        print(f"  [{i:02d}] kl={kl:9.5f} maxd={md:8.4f} top1={s:4d}/{t:<4d} meanlogp={r1:7.3f}")
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "collect":
-        ntok = 96
-        topk = 20
-        collect(sys.argv[2], sys.argv[3], sys.argv[4], ntok, topk)
-    elif sys.argv[1] == "compare":
-        compare(sys.argv[2], sys.argv[3])
+    mode = sys.argv[1]
+    if mode == "collect":
+        collect(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif mode == "score":
+        score(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+    elif mode == "textcompare":
+        textcompare(sys.argv[2], sys.argv[3])
+    elif mode == "scorecompare":
+        scorecompare(sys.argv[2], sys.argv[3])
     else:
         raise SystemExit(__doc__)
