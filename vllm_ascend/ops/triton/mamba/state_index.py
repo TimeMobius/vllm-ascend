@@ -8,6 +8,7 @@ import math
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend import envs
 from vllm_ascend.ops.triton.fast_launch import fast_launch
 
 STATE_IO_BLOCK_SIZE = 1024
@@ -161,6 +162,53 @@ def _validate_scatter_inputs(
         raise ValueError("each source row must be contiguous")
 
 
+def _torch_state_io_enabled() -> bool:
+    """310P has no Triton backend, so fall back to device-side torch row IO."""
+    return bool(envs.VLLM_ASCEND_RWKV7_DISABLE_TRITON)
+
+
+def _gather_rows_torch(
+    state: torch.Tensor,
+    indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    *,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Torch equivalent of ``_gather_ssm_states_kernel``.
+
+    Advanced indexing already honours ``state.stride(0)`` padding, so the only
+    extra work is zeroing rows whose sequence has no initial state. No host sync
+    happens here, which keeps the path usable inside ACL graph capture.
+    """
+    inner = state.shape[1:]
+    out_dtype = state.dtype if output_dtype is None else output_dtype
+    idx = indices.to(torch.int64)
+    if idx.numel() == 0:
+        return torch.zeros((0, *inner), dtype=out_dtype, device=state.device)
+    gathered = state[idx].to(out_dtype)
+    valid = has_initial_state.to(torch.bool).reshape((-1,) + (1,) * len(inner))
+    return torch.where(valid, gathered, torch.zeros_like(gathered))
+
+
+def _scatter_rows_torch(
+    state: torch.Tensor, indices: torch.Tensor, source: torch.Tensor
+) -> None:
+    """Torch equivalent of ``_scatter_ssm_states_kernel``.
+
+    Negative indices mean "no slot"; those positions keep their previous value.
+    """
+    idx = indices.to(torch.int64)
+    if idx.numel() == 0:
+        return
+    valid = idx >= 0
+    safe = torch.where(valid, idx, torch.zeros_like(idx))
+    previous = state.index_select(0, safe)
+    merged = torch.where(
+        valid.reshape((-1,) + (1,) * (state.dim() - 1)), source.to(state.dtype), previous
+    )
+    state.index_copy_(0, safe, merged)
+
+
 def gather_ssm_states(
     state: torch.Tensor,
     indices: torch.Tensor,
@@ -183,6 +231,11 @@ def gather_ssm_states(
     if not _already_validated(state, indices):
         _validate_gather_inputs(state, indices, has_initial_state)
         _remember_validated(state, indices)
+
+    if _torch_state_io_enabled():
+        return _gather_rows_torch(
+            state, indices, has_initial_state, output_dtype=output_dtype
+        )
 
     output = torch.empty(
         (indices.numel(), *state.shape[1:]),
@@ -226,6 +279,9 @@ def scatter_ssm_states_(
     if not _already_validated(state, indices):
         _validate_scatter_inputs(state, indices, source)
         _remember_validated(state, indices)
+    if _torch_state_io_enabled():
+        _scatter_rows_torch(state, indices, source)
+        return
     if indices.numel() == 0:
         return
 
@@ -342,6 +398,14 @@ def gather_ssm_states_pair(
         _validate_gather_inputs(state_a, indices, has_initial_state)
         _remember_validated(state_a, indices)
 
+    if _torch_state_io_enabled():
+        return (
+            _gather_rows_torch(state_a, indices, has_initial_state),
+            _gather_rows_torch(
+                state_b, indices, has_initial_state, output_dtype=state_b.dtype
+            ),
+        )
+
     shape = (indices.numel(), *state_a.shape[1:])
     out_a = torch.empty(shape, dtype=state_a.dtype, device=state_a.device)
     out_b = torch.empty(shape, dtype=state_b.dtype, device=state_b.device)
@@ -390,6 +454,10 @@ def scatter_ssm_states_pair_(
     if not _already_validated(state_a, indices):
         _validate_scatter_inputs(state_a, indices, source_a)
         _remember_validated(state_a, indices)
+    if _torch_state_io_enabled():
+        _scatter_rows_torch(state_a, indices, source_a)
+        _scatter_rows_torch(state_b, indices, source_b)
+        return
     if indices.numel() == 0:
         return
 

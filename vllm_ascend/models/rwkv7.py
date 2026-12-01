@@ -425,6 +425,56 @@ def _rwkv7_recurrent_scan(
     return torch.stack(outputs, dim=0), recurrent_state
 
 
+_VARLEN_BOUNDS_CACHE: dict[int, list[int]] = {}
+
+
+def _varlen_seq_bounds(
+    query_start_loc: torch.Tensor,
+    seq_bounds_cpu: torch.Tensor | None,
+    total_tokens: int,
+) -> list[int] | None:
+    """Return host-side sequence boundaries for the varlen recurrent scan.
+
+    ``int(query_start_loc[i].item())`` synchronises the stream, which is illegal
+    while an ACL graph is captured and pure overhead outside it. Prefer the
+    caller's CPU copy, then vllm's own ``query_start_loc_cpu``, and finally a
+    uniform-batch reconstruction (the same trick GDN uses on 310P).
+    """
+    if seq_bounds_cpu is not None:
+        return [int(v) for v in seq_bounds_cpu.tolist()]
+    n_seq = int(query_start_loc.numel()) - 1
+    cached = _VARLEN_BOUNDS_CACHE.get(n_seq)
+    if cached is not None:
+        return cached
+    try:
+        from vllm.forward_context import get_forward_context
+
+        ctx = get_forward_context()
+        attn_metadata = getattr(ctx, "attn_metadata", None)
+        metas = (
+            list(attn_metadata.values())
+            if isinstance(attn_metadata, dict)
+            else [attn_metadata]
+        )
+        for meta in metas:
+            cpu = getattr(meta, "query_start_loc_cpu", None)
+            if cpu is None or not torch.is_tensor(cpu):
+                continue
+            if cpu.device.type != "cpu" or cpu.numel() - 1 != n_seq:
+                continue
+            bounds = [int(v) for v in cpu.tolist()]
+            _VARLEN_BOUNDS_CACHE[n_seq] = bounds
+            return bounds
+    except Exception:
+        pass
+    if n_seq > 0 and total_tokens % n_seq == 0:
+        step = total_tokens // n_seq
+        bounds = [idx * step for idx in range(n_seq + 1)]
+        _VARLEN_BOUNDS_CACHE[n_seq] = bounds
+        return bounds
+    return None
+
+
 def _rwkv7_recurrent_scan_varlen(
     r: torch.Tensor,
     w: torch.Tensor,
@@ -434,6 +484,7 @@ def _rwkv7_recurrent_scan_varlen(
     a: torch.Tensor,
     query_start_loc: torch.Tensor,
     initial_state: torch.Tensor | None,
+    seq_bounds_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     outputs: list[torch.Tensor] = []
     final_states: list[torch.Tensor] = []
@@ -456,9 +507,14 @@ def _rwkv7_recurrent_scan_varlen(
         )
         return seq_output, seq_final_state.unsqueeze(0)
 
+    bounds = _varlen_seq_bounds(query_start_loc, seq_bounds_cpu, int(r.shape[0]))
     for seq_idx in range(num_sequences):
-        start = int(query_start_loc[seq_idx].item())
-        end = int(query_start_loc[seq_idx + 1].item())
+        if bounds is None:
+            start = int(query_start_loc[seq_idx].item())
+            end = int(query_start_loc[seq_idx + 1].item())
+        else:
+            start = bounds[seq_idx]
+            end = bounds[seq_idx + 1]
         seq_initial_state = None if initial_state is None else initial_state[seq_idx]
         seq_output, seq_final_state = _rwkv7_recurrent_scan(
             r[start:end],
@@ -784,7 +840,9 @@ class RWKV7GroupNorm(nn.Module):
             xg = x.view(x.shape[0], self.local_num_heads, self.head_dim)
             mean = xg.mean(dim=2, keepdim=True)
             var = xg.var(dim=2, keepdim=True, unbiased=False)
-            xg = (xg - mean) / torch.sqrt(var + self.eps)
+            # aclnnDiv is rejected inside ACL graph capture on 310P, so scale by the
+            # reciprocal square root instead of dividing.
+            xg = (xg - mean) * torch.rsqrt(var + self.eps)
             xg = xg * weight.to(torch.float32).view(1, self.local_num_heads, self.head_dim)
             xg = xg + bias.to(torch.float32).view(1, self.local_num_heads, self.head_dim)
             return xg.view(x.shape[0], -1)
@@ -2105,13 +2163,33 @@ class RWKV7Block(nn.Module, MambaBase):
                 rwkv7_shift_state_cache,
             )
 
-            rwkv7_shift_state_cache(
-                self.kv_cache[0],
-                self.kv_cache[2],
-                decode_output_slot_ids,
-                attn_shift,
-                ffn_shift,
-            )
+            if envs.VLLM_ASCEND_RWKV7_DISABLE_TRITON:
+                # 310P has no Triton backend; write both shift caches with the
+                # same device-side row scatter used for the recurrent state.
+                _shift_slots = decode_output_slot_ids.to(torch.int64)
+                _shift_valid = _shift_slots >= 0
+                _shift_safe = torch.where(
+                    _shift_valid, _shift_slots, torch.zeros_like(_shift_slots)
+                )
+                for _cache, _source in (
+                    (self.kv_cache[0], attn_shift),
+                    (self.kv_cache[2], ffn_shift),
+                ):
+                    _rows = _cache.reshape(_cache.shape[0], -1)
+                    _values = _source.to(_cache.dtype).reshape(
+                        _source.shape[0], _rows.shape[1]
+                    )
+                    _previous = _rows.index_select(0, _shift_safe)
+                    _merged = torch.where(_shift_valid.unsqueeze(1), _values, _previous)
+                    _rows.index_copy_(0, _shift_safe, _merged)
+            else:
+                rwkv7_shift_state_cache(
+                    self.kv_cache[0],
+                    self.kv_cache[2],
+                    decode_output_slot_ids,
+                    attn_shift,
+                    ffn_shift,
+                )
             if not can_use_cache_recurrent:
                 scatter_ssm_states_(
                     self.kv_cache[1],
