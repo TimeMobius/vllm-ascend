@@ -989,11 +989,36 @@ def _patch_recurrent_inputs():
         a_pre = self.a_lora(xa)
         g = self.g_lora(xg)
 
+        # F2: ask the gate kernel for fp32 outputs, so the bf16 write + fp32
+        # re-read of `rwkv7_cast4` disappears (the gate kernel keeps the same
+        # bf16 rounding in-register). Only the decode fused path consumes these.
+        fp32_gates = (
+            getattr(self, "_ascend_decode_gates_fp32_scope", False)
+            and _can_use_decode_fp32_gates(r, w_pre, a_pre, k, v)
+        )
+
         # Fold sigmoid(w_pre)*scale, sigmoid(a_pre) and the v lerp into one
         # launch. The unfused form is five elementwise launches per layer and
         # each of them is dispatch-bound at decode batch sizes.
         gates_used = False
-        if _can_use_postproj_kernel(
+        if fp32_gates:
+            try:
+                w, a, v_gate = ops.rwkv7_gates(
+                    w_pre,
+                    a_pre,
+                    v_pre,
+                    gates_v,
+                    gates_v_first,
+                    LOG_DECAY_SCALE,
+                    out_dtype=torch.float32,
+                )
+                if v_gate is not None:
+                    v = v_gate
+                gates_used = True
+            except Exception:
+                gates_used = False
+                fp32_gates = False
+        if not gates_used and _can_use_postproj_kernel(
             r, k, w_pre, a_pre, v_pre, gates_v, gates_v_first
         ):
             try:
@@ -1025,7 +1050,15 @@ def _patch_recurrent_inputs():
             hidden_states.dtype == torch.bfloat16
             and getattr(self, "_ascend_bf16_prefill", False)
         )
-        if bf16_prefill:
+        if fp32_gates:
+            # w/a/v are already fp32 and `r` stays in the model dtype (the
+            # fused decode kernel upcasts it in-register), so no cast at all.
+            r = r.view(-1, self.local_num_heads, self.head_dim)
+            w = w.view(-1, self.local_num_heads, self.head_dim)
+            k = k.view(-1, self.local_num_heads, self.head_dim)
+            a = a.view(-1, self.local_num_heads, self.head_dim)
+            v = v.view(-1, self.local_num_heads, self.head_v_dim)
+        elif bf16_prefill:
             r = r.view(-1, self.local_num_heads, self.head_dim)
             w = w.view(-1, self.local_num_heads, self.head_dim)
             k = k.view(-1, self.local_num_heads, self.head_dim)
@@ -1997,6 +2030,10 @@ _FUSED_DECODE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _FUSED_DECODE_KK_PRE = os.environ.get(
     "VLLM_ASCEND_RWKV7_FUSED_DECODE_KK_PRE", "1"
 ) != "0"
+#: ``rwkv7_gates`` writing fp32 directly so ``rwkv7_cast4`` disappears (F2).
+_FUSED_DECODE_CAST4 = os.environ.get(
+    "VLLM_ASCEND_RWKV7_FUSED_DECODE_CAST4", "1"
+) != "0"
 
 
 def _cached_epilogue_params(self):
@@ -2030,6 +2067,47 @@ def _cached_epilogue_params(self):
         )
         self._ascend_gnorm_b_fp32 = local_b
     return local_r_k, local_w, local_b
+
+
+def _can_use_decode_fp32_gates(
+    r: torch.Tensor,
+    w_pre: torch.Tensor,
+    a_pre: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+) -> bool:
+    """Whether the decode projection may ask ``rwkv7_gates`` for fp32 outputs.
+
+    Runs before the gate chain, so it validates the raw linear outputs. The
+    gate kernel reproduces the bf16 rounding of its old bf16 buffers, and the
+    key stays in the model dtype (the fused decode kernel casts it in-register),
+    which is what removes ``rwkv7_cast4``.
+    """
+    if not _FUSED_DECODE_EPILOGUE or not _FUSED_DECODE_CAST4:
+        return False
+    if (
+        envs_ascend.VLLM_ASCEND_RWKV7_DISABLE_TRITON
+        or not _RWKV7_CONFIG.operator_enabled("epilogue")
+        or not _RWKV7_CONFIG.recurrent_enabled()
+        or not _RWKV7_CONFIG.recurrent_backend.uses_triton_t1
+    ):
+        return False
+    if not _is_npu_available() or r.device.type != "npu" or r.numel() == 0:
+        return False
+    if r.ndim != 2 or w_pre.ndim != 2 or a_pre.ndim != 2 or k.ndim != 2:
+        return False
+    if r.shape != w_pre.shape or r.shape != a_pre.shape or r.shape != k.shape:
+        return False
+    if v.ndim != 2 or v.shape[0] != r.shape[0]:
+        return False
+    if r.shape[1] % 64 or v.shape[1] % 64:
+        return False
+    dtype = r.dtype
+    if dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if w_pre.dtype != dtype or a_pre.dtype != dtype or k.dtype != dtype or v.dtype != dtype:
+        return False
+    return all(t.is_contiguous() for t in (r, w_pre, a_pre, k, v))
 
 
 def _can_use_kk_pre_folded_decode(
@@ -2108,11 +2186,17 @@ def _can_use_fused_decode_kk(
     B = slot_ids.shape[0]
     if slot_ids.dtype != torch.long or not slot_ids.is_contiguous():
         return False
-    for t in (w, a, v, r):
+    # ``w``/``a`` must be the fp32 the gate chain produces. ``k``/``v``/``r`` may
+    # stay in the model dtype: the kernel upcasts them in-register, which is
+    # exactly what rwkv7_cast4 did (layer 0 never runs the value lerp, so its
+    # ``v`` stays a raw projection).
+    for t in (w, a):
         if t.dtype != torch.float32 or not t.is_contiguous():
             return False
-    if k.dtype not in (torch.bfloat16, torch.float32) or not k.is_contiguous():
-        return False
+    model_dtypes = (torch.bfloat16, torch.float16, torch.float32)
+    for t in (k, v, r):
+        if t.dtype not in model_dtypes or not t.is_contiguous():
+            return False
     if (
         w.shape != (B, H, D)
         or a.shape != (B, H, D)
@@ -2266,13 +2350,16 @@ def _patch_decode_fused_epilogue():
         # projection must not materialise k_adj/kk for this one call. Any
         # fallback re-runs the projection with the flag cleared.
         previous_scope = getattr(self, "_ascend_decode_kk_fused_scope", False)
+        previous_gates = getattr(self, "_ascend_decode_gates_fp32_scope", False)
         self._ascend_decode_kk_fused_scope = True
+        self._ascend_decode_gates_fp32_scope = True
         try:
             r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
                 hidden_states, delta, v_first
             )
         finally:
             self._ascend_decode_kk_fused_scope = previous_scope
+            self._ascend_decode_gates_fp32_scope = previous_gates
         output = None
         dense_rows = rwkv7_recurrent_cache_rows_dense(recurrent_cache)
         if (

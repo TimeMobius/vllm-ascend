@@ -14,7 +14,9 @@ import unittest
 
 import torch
 
+from vllm_ascend.models.rwkv7 import LOG_DECAY_SCALE
 from vllm_ascend.ops.triton.fla.rwkv7_kk_pre import rwkv7_kk_pre
+from vllm_ascend.ops.triton.fla.rwkv7_postproj import rwkv7_gates
 from vllm_ascend.ops.triton.fla.rwkv7_recurrent_epilogue_fused import (
     rwkv7_recurrent_epilogue_fused,
     rwkv7_recurrent_epilogue_kk_fused,
@@ -121,6 +123,53 @@ class TestDecodeKKFusedParity(unittest.TestCase):
                 out1, cache1 = _fused_path(x)
                 self.assertTrue(torch.equal(out0, out1))
                 self.assertTrue(torch.equal(cache0, cache1))
+
+
+class TestGatesFp32Outputs(unittest.TestCase):
+    """``rwkv7_gates(out_dtype=float32)`` must equal the bf16-buffer chain.
+
+    That is what lets the decode path drop ``rwkv7_cast4``: the gate kernel
+    reproduces the bf16 rounding its old bf16 output buffers applied, so the
+    fp32 values are the ones cast4 used to produce.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.npu.is_available():
+            raise unittest.SkipTest("NPU not available, skipping RWKV7 tests")
+
+    def test_fp32_matches_cast4_chain(self):
+        T, H, D = 128, 40, 64
+        torch.manual_seed(0)
+        w_pre = torch.randn(T, H * D, device="npu", dtype=torch.bfloat16)
+        a_pre = torch.randn(T, H * D, device="npu", dtype=torch.bfloat16)
+        v_pre = torch.randn(T, H * D, device="npu", dtype=torch.bfloat16)
+        v = torch.randn(T, H * D, device="npu", dtype=torch.bfloat16)
+        v_first = torch.randn(T, H * D, device="npu", dtype=torch.bfloat16)
+
+        w1, a1, v1 = rwkv7_gates(w_pre, a_pre, v_pre, v, v_first, LOG_DECAY_SCALE)
+        self.assertEqual(w1.dtype, torch.bfloat16)
+        w2, a2, v2 = rwkv7_gates(
+            w_pre, a_pre, v_pre, v, v_first, LOG_DECAY_SCALE, out_dtype=torch.float32
+        )
+        self.assertEqual(w2.dtype, torch.float32)
+        self.assertTrue(torch.equal(w1.float(), w2))
+        self.assertTrue(torch.equal(a1.float(), a2))
+        self.assertTrue(torch.equal(v1.float(), v2))
+
+    def test_fp32_without_value_lerp(self):
+        # Layer 0: HAS_V is False and the value tensor is passed through.
+        T, H, D = 64, 40, 64
+        torch.manual_seed(1)
+        w_pre = torch.randn(T, H * D, device="npu", dtype=torch.bfloat16)
+        a_pre = torch.randn(T, H * D, device="npu", dtype=torch.bfloat16)
+        w2, a2, v2 = rwkv7_gates(
+            w_pre, a_pre, None, None, None, LOG_DECAY_SCALE, out_dtype=torch.float32
+        )
+        w1, a1, v1 = rwkv7_gates(w_pre, a_pre, None, None, None, LOG_DECAY_SCALE)
+        self.assertIsNone(v2)
+        self.assertTrue(torch.equal(w1.float(), w2))
+        self.assertTrue(torch.equal(a1.float(), a2))
 
 
 if __name__ == "__main__":

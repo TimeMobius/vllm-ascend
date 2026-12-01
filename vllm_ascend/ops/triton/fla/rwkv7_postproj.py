@@ -54,6 +54,7 @@ def rwkv7_gates_fwd_kernel(
     numel,
     scale,
     HAS_V: tl.constexpr,
+    OUT_FP32: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """w = scale * sigmoid(w_pre); a = sigmoid(a_pre); v = lerp(v, v_first, sigmoid(v_pre)).
@@ -75,8 +76,19 @@ def rwkv7_gates_fwd_kernel(
         w_sig = 1.0 / (1.0 + tl.exp(-w_vals))
         w_sig = w_sig.to(tl.bfloat16).to(tl.float32)
         a_sig = 1.0 / (1.0 + tl.exp(-a_vals))
-        tl.store(w_out + offsets, w_sig * scale, mask=mask)
-        tl.store(a_out + offsets, a_sig, mask=mask)
+        if OUT_FP32:
+            # fp32 outputs keep the bf16 rounding the bf16 buffers used to
+            # apply, so the values match the two-kernel chain exactly while the
+            # bf16 write + fp32 re-read (rwkv7_cast4) disappear.
+            tl.store(
+                w_out + offsets,
+                (w_sig * scale).to(tl.bfloat16).to(tl.float32),
+                mask=mask,
+            )
+            tl.store(a_out + offsets, a_sig.to(tl.bfloat16).to(tl.float32), mask=mask)
+        else:
+            tl.store(w_out + offsets, w_sig * scale, mask=mask)
+            tl.store(a_out + offsets, a_sig, mask=mask)
 
         if HAS_V:
             p_vals = tl.load(v_pre + offsets, mask=mask, other=0.0).to(tl.float32)
@@ -84,11 +96,10 @@ def rwkv7_gates_fwd_kernel(
             f_vals = tl.load(v_first + offsets, mask=mask, other=0.0).to(tl.float32)
             v_sig = 1.0 / (1.0 + tl.exp(-p_vals))
             v_sig = v_sig.to(tl.bfloat16).to(tl.float32)
-            tl.store(
-                v_out + offsets,
-                v_vals + v_sig * (f_vals - v_vals),
-                mask=mask,
-            )
+            b_lerp = v_vals + v_sig * (f_vals - v_vals)
+            if OUT_FP32:
+                b_lerp = b_lerp.to(tl.bfloat16).to(tl.float32)
+            tl.store(v_out + offsets, b_lerp, mask=mask)
 
 
 @triton.jit
@@ -253,8 +264,14 @@ def rwkv7_gates(
     v: torch.Tensor | None = None,
     v_first: torch.Tensor | None = None,
     scale: float = 1.0,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Fused LoRA gate activation chain for one decoder layer."""
+    """Fused LoRA gate activation chain for one decoder layer.
+
+    ``out_dtype=torch.float32`` emits the same values (the bf16 rounding the
+    bf16 buffers apply is reproduced in-kernel) so a caller that only feeds
+    fp32 consumers -- the fused decode kernel -- can skip ``rwkv7_cast4``.
+    """
     has_v = v_pre is not None
     usable = _triton_usable(w_pre, a_pre)
     if has_v:
@@ -263,9 +280,9 @@ def rwkv7_gates(
     if not usable:
         return rwkv7_gates_reference(w_pre, a_pre, v_pre, v, v_first, scale)
 
-    w_out = torch.empty_like(w_pre)
-    a_out = torch.empty_like(a_pre)
-    v_out = torch.empty_like(v) if has_v else None
+    w_out = torch.empty_like(w_pre, dtype=out_dtype)
+    a_out = torch.empty_like(a_pre, dtype=out_dtype)
+    v_out = torch.empty_like(v, dtype=out_dtype) if has_v else None
 
     numel = w_pre.numel()
     grid, _ = _launch_grid(numel)
@@ -281,6 +298,7 @@ def rwkv7_gates(
         numel=numel,
         scale=scale,
         HAS_V=has_v,
+        OUT_FP32=out_dtype == torch.float32,
         BLOCK_SIZE=_ELEMENTWISE_BLOCK,
         num_warps=4,
     )
