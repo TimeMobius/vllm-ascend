@@ -8,6 +8,8 @@ entries:
     text: "Reduced RWKV7 prefill cost on Ascend by capturing ACL graphs on a 1.5x token-bucket ladder instead of a powers-of-two ladder, so a batch no longer replays a graph roughly 1.5x its real length. Cold prefill fell from 0.147 to 0.114 ms per token and time to first token at 16-128 concurrent prompts improved by 15-27%."
   - category: performance
     text: "Cut RWKV7 prefill time by about 11% by reshaping the token shift into a bandwidth-bound pass: every program used to search the request boundaries four times per launch, which cost far more than the copy itself. The kernel is 32-50x faster in isolation and 11% of end-to-end prefill, with bit-identical output."
+  - category: performance
+    text: "Cut RWKV7 prefill time on Ascend by about 13% by fusing the kk normalisation into the recurrent scan and handing the epilogue its recurrent-correction scale instead of making it read the projected r and k tensors again. Both changes are bit-exact: prefill logprobs and 32 decode steps reproduce the previous values exactly, and the epilogue kernel no longer reads 80 MB per layer for a single scalar."
   - category: config
     text: "Added RWKV7 prefill graph switches VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH, VLLM_ASCEND_RWKV7_PREFILL_SIZES, VLLM_ASCEND_RWKV7_PREFILL_MAX_ROWS and VLLM_ASCEND_RWKV7_PREFILL_DEBUG, and the VLLM_ASCEND_RWKV7_FAST_LAUNCH kill switch. The align-mode cold prefill can be forced back to a single forward with VLLM_ASCEND_RWKV7_INTERNAL_PREFILL_CHECKPOINT=1, at the cost of the prefix-cache parity above."
   - category: bugfix
