@@ -197,7 +197,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_RWKV7_INTERNAL_PREFILL_CHECKPOINT": lambda: int(
         os.getenv("VLLM_ASCEND_RWKV7_INTERNAL_PREFILL_CHECKPOINT", "0")
     ),
-    # Capture a whole single-request prefill as one ACL graph. 1 (default):    # ``vllm::rwkv7_block_forward`` stops being a piecewise splitting op and a
+    # Capture a whole single-request prefill as one ACL graph. 1 (default):
+    # ``vllm::rwkv7_block_forward`` stops being a piecewise splitting op and a
     # single-request prefill replays a graph captured from a prefill-shaped
     # dummy; multi-request prefill keeps the eager block. 0: the historical
     # behaviour, where the block is an eager piecewise boundary. See
