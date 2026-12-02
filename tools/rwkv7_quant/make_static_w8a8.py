@@ -22,7 +22,10 @@ def main():
     ap.add_argument("--dst", required=True)
     ap.add_argument("--groups", default="main", help="comma list of main,lora,lm_head")
     ap.add_argument("--input-scale", type=float, default=0.05,
-                    help="per-tensor activation scale (1/absmax*127); dummy for speed runs")
+                    help="fallback per-tensor activation scale when --scales is not given")
+    ap.add_argument("--scales", default="", help="calib_stats.json from calibrate_hf_hooks.py")
+    ap.add_argument("--stat", default="absmax", choices=["absmax", "q999"],
+                    help="which activation statistic to turn into input_scale")
     args = ap.parse_args()
     groups = set(args.groups.split(","))
 
@@ -42,6 +45,10 @@ def main():
                 targets.append(prefix)
     targets = sorted(set(targets))
     print(f"static W8A8: {len(targets)} modules (groups={sorted(groups)})")
+    calib = {}
+    if args.scales:
+        calib = json.load(open(args.scales))["stats"]
+        print(f"using {args.stat} scales from {args.scales} ({len(calib)} modules)")
 
     tensors = {}
     for f in sorted(set(wm.values())):
@@ -65,12 +72,14 @@ def main():
         amax = w.abs().amax(1)
         scale = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax)).to(torch.bfloat16).float()
         q = torch.round(w / scale[:, None]).clamp_(-127, 127).to(torch.int8)
-        ins = torch.tensor([args.input_scale], dtype=torch.bfloat16)
+        act = calib.get(prefix)
+        scale_act = float(act[args.stat]) / 127.0 if act and act[args.stat] > 0 else args.input_scale
+        ins = torch.tensor([scale_act], dtype=torch.bfloat16)
         out[prefix + ".weight"] = q
         out[prefix + ".weight_scale"] = scale.unsqueeze(1).to(torch.bfloat16)
         out[prefix + ".weight_offset"] = torch.zeros((w.shape[0], 1), dtype=torch.bfloat16)
         out[prefix + ".quant_bias"] = torch.zeros(w.shape[0], dtype=torch.int32)
-        out[prefix + ".deq_scale"] = (scale * args.input_scale).to(torch.float32)
+        out[prefix + ".deq_scale"] = (scale * scale_act).to(torch.float32)
         out[prefix + ".input_scale"] = ins
         out[prefix + ".input_offset"] = torch.zeros(1, dtype=torch.int8)
         for k in keys:
