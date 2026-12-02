@@ -62,6 +62,7 @@ FFN_ONLY_MODULES = (r"^model\.layers\.\d+\.ffn\.(?:key|value)\.weight$",)
 
 MODULE_SETS = {
     "ffn": FFN_ONLY_MODULES,
+    "ffn+lm_head": FFN_ONLY_MODULES + LM_HEAD_MODULES,
     "main": MAIN_MODULES,
     "main+lora": MAIN_MODULES + LORA_MODULES,
     "all": MAIN_MODULES + LORA_MODULES + LM_HEAD_MODULES,

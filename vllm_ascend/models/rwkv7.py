@@ -2663,9 +2663,13 @@ class RWKV7ForCausalLM(
             if config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
             else:
+                # The LM head may be quantized by a ModelSlim checkpoint: it
+                # is a VocabParallelEmbedding, whose quant path creates the
+                # same weight_scale/weight_offset parameters as a Linear.
                 self.lm_head = ParallelLMHead(
                     config.vocab_size,
                     config.hidden_size,
+                    quant_config=vllm_config.quant_config,
                     prefix=maybe_prefix(prefix, "lm_head"),
                 )
             self.logits_processor = LogitsProcessor(config.vocab_size)
@@ -2702,7 +2706,10 @@ class RWKV7ForCausalLM(
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        logits_dtype = getattr(self.lm_head, "weight", hidden_states).dtype
+        # A quantized lm_head stores int8 weights; the projection must see the
+        # activation dtype (the quant method quantizes it internally).  For an
+        # unquantized head this is identical to the old weight-dtype cast.
+        logits_dtype = hidden_states.dtype
         return self.logits_processor(self.lm_head, hidden_states.to(logits_dtype))
 
     @classmethod
