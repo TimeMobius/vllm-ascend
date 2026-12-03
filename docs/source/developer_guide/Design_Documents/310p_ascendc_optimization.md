@@ -143,3 +143,24 @@
 1. 在主构建里保留 4 算子配置，仅把 rwkv7 的 `src` 目录**手工补**进 `binary/ascend310p/src/` 后跑 custom-package 的 kernel 打包目标；
 2. 换到 `quay.io/ascend/vllm-ascend:nightly-main-310p` 容器内构建（该镜像的 CANN/torch_npu 组合已验证能生成 20 个算子），
    把本仓库挂载进去只编扩展 + 自定义算子。
+
+## 突破：rwkv7 AscendC 算子已能为 310P 打包（2026-12-04 00:25）
+
+**根因**：`csrc/build_aclnn.sh` 按 SoC 硬编码 custom op 列表，ascend310p 分支只有 4 个算子
+（causal_conv1d_v310 / recurrent_gated_delta_rule_v310 / chunk_fwd_o_vllm /
+chunk_gated_delta_rule_fwd_h_vllm）。所以无论怎么改 CMake 缓存，`rwkv7_alt_recurrent` 都不会被编。
+
+加上后 `bash csrc/build_aclnn.sh <repo> ascend310p3` → **ACLNN_BUILD_EXIT=0**，并且：
+- 包内已生成 `op_impl/ai_core/tbe/custom_transformer_impl/ascendc/rwkv7_alt_recurrent/`（kernel 源码 + tiling_data）
+  与 `dynamic/rwkv7_alt_recurrent.py`（TBE 运行时编译）；
+- 已安装到 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/.../ascendc/rwkv7_alt_recurrent`；
+- vendor 库 `libcust_opapi.so` 导出了 **`aclnnRWKV7AltRecurrent`** 与
+  **`aclnnRWKV7AltRecurrentGetWorkspaceSize`**（注意大写 `RWKV7`）。
+
+**下一步（最后一段）**：
+1. 写 `csrc/attention/rwkv7_alt_recurrent/rwkv7_alt_recurrent_torch_adpt.cpp`：用上述两段式 aclnn API 实现
+   `vllm_ascend::npu_rwkv7_alt_recurrent`，并加入扩展的源文件列表；
+2. 在 `csrc/torch_binding.cpp` 的 `#ifdef ASCEND_PLATFORM_310P` 块注册 `ops.def/impl`，
+   同时把 adapter 的 include 移出 `VLLM_ENABLE_ATB_AND_DIRECT_KERNELS`；
+3. 重建扩展 → 验证 `hasattr(torch.ops._C_ascend, "npu_rwkv7_alt_recurrent")`；
+4. 与 `fused_recurrent_rwkv7_ref` 做数值对比（目标 <1e-5），再开 `RWKV7_RECURRENT_BACKEND=ascendc` 测性能。
