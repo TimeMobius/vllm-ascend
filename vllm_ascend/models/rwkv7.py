@@ -173,6 +173,17 @@ EPILOGUE_ROWS_FORMULA_COEFFICIENTS: Final = (
     (8, (0.0235535208, -0.1348864894, 0.3756985597, -0.1394841317, 4.9003592273)),
     (16, (-0.0141958960, 0.3891387020, -1.8263008726, 2.3748998952, 8.7918763541)),
 )
+# The fit above is indexed by ``total_rows`` alone, but it was measured at H=16,
+# where a 16-row tile is exactly one token's worth of heads. At H=40 (this
+# model) the same tile spans 16 heads of a single token, and the geometry that
+# made ROWS=16 win at large batches no longer holds: measuring the corr kernel
+# at H=40/V=64/D=64 gives 1760us for ROWS=8 against 3074us for ROWS=16 at
+# 163840 rows, 223/402us at 20480 rows and 8277/12920us at 640000 rows
+# (ROWS<=4 is within 2% of 8 but never faster). So prefill-sized launches pin
+# ROWS=8; launches below the threshold keep the fitted choice, which is what
+# decode uses (c=128 single-token decode is 5120 rows).
+EPILOGUE_ROWS_LARGE_LAUNCH: Final = 8
+EPILOGUE_ROWS_LARGE_MIN_ROWS: Final = 20480
 _NATIVE_RWKV7_BLOCK_RE = re.compile(r"blocks\.(\d+)\.(.+)")
 
 _NATIVE_RWKV7_TOP_LEVEL_NAME_MAP = {
@@ -252,6 +263,8 @@ def select_epilogue_rows(num_tokens: int, num_heads: int) -> int:
         for model in EPILOGUE_ROWS_FORMULA_COEFFICIENTS
         if model[0] in EPILOGUE_ROWS_CANDIDATES and model[0] <= total_rows
     )
+    if total_rows >= EPILOGUE_ROWS_LARGE_MIN_ROWS:
+        return EPILOGUE_ROWS_LARGE_LAUNCH
     return min(available_models, key=predicted_duration)[0]
 
 
