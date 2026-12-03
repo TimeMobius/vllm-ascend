@@ -21,6 +21,7 @@
 # mypy: ignore-errors
 
 from functools import lru_cache
+from typing import Final
 
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -275,6 +276,189 @@ def rwkv7_lnx_rkvres_xg_corr_fwd_kernel(
         )
 
 
+# ---------------------------------------------------------------------------
+# Prefill epilogue, head-fixed tiling.
+#
+# The scalar-row kernel above walks ROWS consecutive token-head rows per
+# program. Two properties make that slow on this part:
+#
+# * every row is its own 64-lane (256 B) load/store, and 256 B-granular
+#   streaming measures ~114 GB/s where a wide contiguous tile reaches
+#   870-1500 GB/s;
+# * ``weight``/``bias`` are per-head constants (40*64 fp32 = 10 KB) but get
+#   re-loaded once per row through a ``row % num_heads`` gather. At 163840 rows
+#   that gather alone cost 274 us of a 368 us tiled kernel (T=4096, H=40),
+#   i.e. as much as all of the real traffic together.
+#
+# These kernels instead give one program TOKENS tokens of one fixed head, so
+# ``weight``/``bias`` are loaded once per program and every buffer is a
+# [TOKENS, HEAD_V] tile whose rows are HEAD_V contiguous elements with a
+# ``num_heads * head_v_dim`` stride. The group-norm statistics reduce along the
+# lane axis, which reproduces the scalar-row mean/variance bit for bit.
+#
+# ``rstd`` is the one value that cannot move to the tile form: ``tl.rsqrt`` on a
+# multi-element tensor lowers to the vector approximation, which differs from
+# the scalar instruction by 1 ulp on ~6% of inputs. The reference path runs
+# that scalar instruction once per row, so ``_corr_rstd_kernel`` splits each
+# row's variance into a shape-[1] leaf (those do lower to the scalar
+# instruction) and takes the rsqrt there. That costs ~220 cycles per row, which
+# is why the bit-identical prefill epilogue is three launches rather than one.
+_EPILOGUE_HEAD_MIN_ROWS: Final = 40960
+_EPILOGUE_HEAD_TOKENS: Final = 64
+_EPILOGUE_RSTD_BLOCK: Final = 16
+_EPILOGUE_RSTD_STEPS: Final = 2
+# The head-fixed kernels do the row arithmetic in int32; above this many
+# elements the scalar-row kernel (int64 rows) keeps the launch.
+_EPILOGUE_INT32_ELEMENTS: Final = 2**31 - 1
+
+
+@triton.jit(do_not_specialize=["eps"])
+def rwkv7_lnx_rkvres_xg_corr_stats_kernel(
+    recurrent_output,
+    mean_out,
+    var_out,
+    num_tokens,
+    eps,
+    NUM_HEADS: tl.constexpr,
+    HEAD_V: tl.constexpr,
+    TOKENS: tl.constexpr,
+):
+    """Group-norm mean/variance for TOKENS tokens of one fixed head."""
+    token_blk = tl.program_id(0)
+    head = tl.program_id(1)
+
+    tokens = token_blk * TOKENS + tl.arange(0, TOKENS)
+    valid = tokens < num_tokens
+    lanes = tl.arange(0, HEAD_V)
+    rows = tokens * NUM_HEADS + head
+    base = rows[:, None] * HEAD_V + lanes[None, :]
+    row_mask = valid[:, None]
+
+    x_vals = tl.load(recurrent_output + base, mask=row_mask, other=0.0).to(tl.float32)
+    mean = tl.sum(x_vals, axis=1) / HEAD_V
+    centered = tl.where(row_mask, x_vals - mean[:, None], 0.0)
+    var = tl.sum(centered * centered, axis=1) / HEAD_V
+
+    tl.store(mean_out + rows, mean, mask=valid)
+    tl.store(var_out + rows, var, mask=valid)
+
+
+@triton.jit(do_not_specialize=["eps"])
+def rwkv7_lnx_rkvres_xg_corr_rstd_kernel(
+    var_in,
+    rstd_out,
+    num_rows,
+    eps,
+    BLK: tl.constexpr,
+    STEPS: tl.constexpr,
+):
+    """``rsqrt(var + eps)`` per row on the scalar instruction (bit-exact).
+
+    ``BLK`` must be 16: the split tree below is unrolled for exactly four
+    levels, and shape-[1] leaves are what select the scalar lowering.
+    ``STEPS`` chunks of ``BLK`` rows are handled per program so the launch stays
+    inside one grid dimension.
+    """
+    pid = tl.program_id(0)
+    for step in tl.static_range(0, STEPS):
+        offs = (pid * STEPS + step) * BLK + tl.arange(0, BLK)
+        mask = offs < num_rows
+        v = tl.load(var_in + offs, mask=mask, other=0.0)
+
+        a, b = tl.split(tl.reshape(v, (8, 2)))
+        a0, a1 = tl.split(tl.reshape(a, (4, 2)))
+        b0, b1 = tl.split(tl.reshape(b, (4, 2)))
+        a00, a01 = tl.split(tl.reshape(a0, (2, 2)))
+        a10, a11 = tl.split(tl.reshape(a1, (2, 2)))
+        b00, b01 = tl.split(tl.reshape(b0, (2, 2)))
+        b10, b11 = tl.split(tl.reshape(b1, (2, 2)))
+        p0, p1 = tl.split(tl.reshape(a00, (1, 2)))
+        p2, p3 = tl.split(tl.reshape(a01, (1, 2)))
+        p4, p5 = tl.split(tl.reshape(a10, (1, 2)))
+        p6, p7 = tl.split(tl.reshape(a11, (1, 2)))
+        p8, p9 = tl.split(tl.reshape(b00, (1, 2)))
+        pa, pb = tl.split(tl.reshape(b01, (1, 2)))
+        pc, pd = tl.split(tl.reshape(b10, (1, 2)))
+        pe, pf = tl.split(tl.reshape(b11, (1, 2)))
+
+        q0 = tl.rsqrt(p0 + eps)
+        q1 = tl.rsqrt(p1 + eps)
+        q2 = tl.rsqrt(p2 + eps)
+        q3 = tl.rsqrt(p3 + eps)
+        q4 = tl.rsqrt(p4 + eps)
+        q5 = tl.rsqrt(p5 + eps)
+        q6 = tl.rsqrt(p6 + eps)
+        q7 = tl.rsqrt(p7 + eps)
+        q8 = tl.rsqrt(p8 + eps)
+        q9 = tl.rsqrt(p9 + eps)
+        qa = tl.rsqrt(pa + eps)
+        qb = tl.rsqrt(pb + eps)
+        qc = tl.rsqrt(pc + eps)
+        qd = tl.rsqrt(pd + eps)
+        qe = tl.rsqrt(pe + eps)
+        qf = tl.rsqrt(pf + eps)
+
+        j0 = tl.reshape(tl.join(q0, q1), (2,))
+        j1 = tl.reshape(tl.join(q2, q3), (2,))
+        j2 = tl.reshape(tl.join(q4, q5), (2,))
+        j3 = tl.reshape(tl.join(q6, q7), (2,))
+        j4 = tl.reshape(tl.join(q8, q9), (2,))
+        j5 = tl.reshape(tl.join(qa, qb), (2,))
+        j6 = tl.reshape(tl.join(qc, qd), (2,))
+        j7 = tl.reshape(tl.join(qe, qf), (2,))
+        m0 = tl.reshape(tl.join(j0, j1), (4,))
+        m1 = tl.reshape(tl.join(j2, j3), (4,))
+        m2 = tl.reshape(tl.join(j4, j5), (4,))
+        m3 = tl.reshape(tl.join(j6, j7), (4,))
+        n0 = tl.reshape(tl.join(m0, m1), (8,))
+        n1 = tl.reshape(tl.join(m2, m3), (8,))
+        tl.store(rstd_out + offs, tl.reshape(tl.join(n0, n1), (16,)), mask=mask)
+
+
+@triton.jit(do_not_specialize=["eps"])
+def rwkv7_lnx_rkvres_xg_corr_apply_kernel(
+    recurrent_output,
+    v,
+    corr_scale,
+    weight,
+    bias,
+    g,
+    mean_in,
+    rstd_in,
+    out,
+    num_tokens,
+    NUM_HEADS: tl.constexpr,
+    HEAD_V: tl.constexpr,
+    TOKENS: tl.constexpr,
+):
+    """Group-norm affine + recurrent correction + gating for one fixed head."""
+    token_blk = tl.program_id(0)
+    head = tl.program_id(1)
+
+    tokens = token_blk * TOKENS + tl.arange(0, TOKENS)
+    valid = tokens < num_tokens
+    lanes = tl.arange(0, HEAD_V)
+    rows = tokens * NUM_HEADS + head
+    base = rows[:, None] * HEAD_V + lanes[None, :]
+    row_mask = valid[:, None]
+
+    x_vals = tl.load(recurrent_output + base, mask=row_mask, other=0.0).to(tl.float32)
+    mean = tl.load(mean_in + rows, mask=valid, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_in + rows, mask=valid, other=0.0).to(tl.float32)
+    weight_vals = tl.load(weight + head * HEAD_V + lanes).to(tl.float32)
+    bias_vals = tl.load(bias + head * HEAD_V + lanes).to(tl.float32)
+    v_vals = tl.load(v + base, mask=row_mask, other=0.0).to(tl.float32)
+    g_vals = tl.load(g + base, mask=row_mask, other=0.0).to(tl.float32)
+    correction_scale = tl.load(corr_scale + rows, mask=valid, other=0.0).to(tl.float32)
+
+    y = (
+        (x_vals - mean[:, None]) * rstd[:, None] * weight_vals[None, :]
+        + bias_vals[None, :]
+        + correction_scale[:, None] * v_vals
+    )
+    tl.store(out + base, (y * g_vals).to(out.dtype.element_ty), mask=row_mask)
+
+
 def rwkv7_lnx_rkvres_xg_with_corr(
     recurrent_output: torch.Tensor,
     v: torch.Tensor,
@@ -303,6 +487,29 @@ def rwkv7_lnx_rkvres_xg_with_corr(
     block_v = _next_pow2_cached(head_v_dim)
     if block_v > 1024:
         raise ValueError(f"head_v_dim too large for the corr epilogue: {head_v_dim}.")
+    # Head-fixed tiling: exact power-of-two lane count, int32 row arithmetic and
+    # one grid dimension for the rstd launch. Everything else keeps the
+    # scalar-row kernel.
+    rstd_blocks = triton.cdiv(total_rows, _EPILOGUE_RSTD_BLOCK * _EPILOGUE_RSTD_STEPS)
+    if (
+        block_v == head_v_dim
+        and num_tokens > 0
+        and num_heads > 0
+        and total_rows >= _EPILOGUE_HEAD_MIN_ROWS
+        and total_rows * head_v_dim <= _EPILOGUE_INT32_ELEMENTS
+        and rstd_blocks <= MAX_GRID_DIM
+    ):
+        return _rwkv7_lnx_rkvres_xg_with_corr_head_fixed(
+            recurrent_output,
+            v,
+            corr_scale,
+            weight,
+            bias,
+            g,
+            eps=eps,
+            output_dtype=output_dtype,
+            head_v_dim=head_v_dim,
+        )
     out = torch.empty(
         (num_tokens, num_heads * head_v_dim), device=g.device, dtype=output_dtype
     )
@@ -336,6 +543,76 @@ def rwkv7_lnx_rkvres_xg_with_corr(
 @lru_cache(maxsize=512)
 def _next_pow2_cached(value: int) -> int:
     return triton.next_power_of_2(value)
+
+
+def _rwkv7_lnx_rkvres_xg_with_corr_head_fixed(
+    recurrent_output: torch.Tensor,
+    v: torch.Tensor,
+    corr_scale: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    g: torch.Tensor,
+    *,
+    eps: float,
+    output_dtype: torch.dtype,
+    head_v_dim: int,
+) -> torch.Tensor:
+    """Head-fixed prefill epilogue: one program per token block and head.
+
+    Three launches (statistics, scalar rsqrt, apply) so the result is
+    bit-identical to the scalar-row kernel.
+    """
+    num_tokens, num_heads, _ = recurrent_output.shape
+    total_rows = num_tokens * num_heads
+    out = torch.empty(
+        (num_tokens, num_heads * head_v_dim), device=g.device, dtype=output_dtype
+    )
+    init_device_properties_triton()
+    tokens = _EPILOGUE_HEAD_TOKENS
+    grid = (triton.cdiv(num_tokens, tokens), num_heads)
+    mean = torch.empty(total_rows, device=g.device, dtype=torch.float32)
+    var = torch.empty(total_rows, device=g.device, dtype=torch.float32)
+    rstd = torch.empty(total_rows, device=g.device, dtype=torch.float32)
+    fast_launch(
+        rwkv7_lnx_rkvres_xg_corr_stats_kernel,
+        grid,
+        (recurrent_output, mean, var, num_tokens, eps, num_heads, head_v_dim, tokens),
+        num_warps=4,
+    )
+    fast_launch(
+        rwkv7_lnx_rkvres_xg_corr_rstd_kernel,
+        (triton.cdiv(total_rows, _EPILOGUE_RSTD_BLOCK * _EPILOGUE_RSTD_STEPS),),
+        (
+            var,
+            rstd,
+            total_rows,
+            eps,
+            _EPILOGUE_RSTD_BLOCK,
+            _EPILOGUE_RSTD_STEPS,
+        ),
+        num_warps=4,
+    )
+    fast_launch(
+        rwkv7_lnx_rkvres_xg_corr_apply_kernel,
+        grid,
+        (
+            recurrent_output,
+            v,
+            corr_scale,
+            weight,
+            bias,
+            g,
+            mean,
+            rstd,
+            out,
+            num_tokens,
+            num_heads,
+            head_v_dim,
+            tokens,
+        ),
+        num_warps=4,
+    )
+    return out
 
 
 def _epilogue_rows_per_tile(total_rows: int) -> int:

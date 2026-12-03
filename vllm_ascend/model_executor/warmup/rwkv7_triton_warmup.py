@@ -17,8 +17,12 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from vllm.triton_utils import HAS_TRITON
+from vllm.triton_utils import triton as _triton
 
-from vllm_ascend.ops.triton.fla.rwkv7_epilogue import rwkv7_lnx_rkvres_xg
+from vllm_ascend.ops.triton.fla.rwkv7_epilogue import (
+    rwkv7_lnx_rkvres_xg,
+    rwkv7_lnx_rkvres_xg_with_corr,
+)
 from vllm_ascend.ops.triton.fla.rwkv7_kk_pre import rwkv7_kk_pre
 from vllm_ascend.ops.triton.fla.rwkv7_mix6 import rwkv7_mix6
 from vllm_ascend.ops.triton.fla.rwkv7_recurrent_t1_cache import (
@@ -49,6 +53,9 @@ _EPILOGUE_MAX_BLOCK = 1024
 # runtime token count, which keeps the scratch allocation tiny.
 _MIN_TRITON_TOKENS = 4
 _PREFILL_WARMUP_TOKENS = 16
+# Token count for the corr epilogue warmup: above EPILOGUE_ROWS_LARGE_MIN_ROWS
+# (20480 rows) so the head-fixed kernels are compiled, not the scalar-row one.
+_EPILOGUE_CORR_WARMUP_TOKENS = 1024
 # The grouped cache kernel has a fixed BLOCK_B constexpr, so a small batch is
 # enough to compile the same specialization used during decode.
 _DECODE_WARMUP_BATCH = 8
@@ -164,6 +171,40 @@ def _warm_epilogue(device: torch.device, shapes: _RWKV7Shapes) -> None:
         )
 
 
+def _warm_epilogue_corr(device: torch.device, shapes: _RWKV7Shapes) -> None:
+    """JIT the fused-scan prefill epilogue, which only the corr entrypoint runs.
+
+    It selects its own tiling from the token count, and the head-fixed kernels
+    only take over from ``EPILOGUE_ROWS_LARGE_MIN_ROWS`` rows up, so warm at a
+    token count above that: compiling inside the first prefill's ACL graph
+    capture would otherwise land on the first real request.
+    """
+    if max(shapes.head_dim, shapes.head_v_dim) > _EPILOGUE_MAX_BLOCK:
+        return
+    if shapes.head_v_dim != _triton.next_power_of_2(shapes.head_v_dim):
+        return
+
+    tokens = _EPILOGUE_CORR_WARMUP_TOKENS
+    num_heads = shapes.local_heads
+    head_v_dim = shapes.head_v_dim
+    local_value_dim = num_heads * head_v_dim
+    recurrent_output = torch.zeros(tokens, num_heads, head_v_dim, dtype=torch.float32, device=device)
+    v = torch.zeros_like(recurrent_output)
+    corr_scale = torch.zeros(tokens * num_heads, dtype=torch.float32, device=device)
+    weight = torch.zeros(local_value_dim, dtype=torch.float32, device=device)
+    bias = torch.zeros(local_value_dim, dtype=torch.float32, device=device)
+    g = torch.zeros(tokens, local_value_dim, dtype=torch.float32, device=device)
+    rwkv7_lnx_rkvres_xg_with_corr(
+        recurrent_output,
+        v,
+        corr_scale,
+        weight,
+        bias,
+        g,
+        eps=shapes.norm_eps,
+    )
+
+
 def _warm_recurrent_t1_cache(worker: NPUWorker, device: torch.device, shapes: _RWKV7Shapes) -> None:
     if shapes.head_dim != _T1_CACHE_STATE_DIM or shapes.head_v_dim != _T1_CACHE_STATE_DIM:
         return
@@ -206,5 +247,6 @@ def rwkv7_triton_warmup(worker: NPUWorker) -> None:
         _warm_mix6(device, dtype, shapes)
         _warm_kk_pre(device, shapes)
         _warm_epilogue(device, shapes)
+        _warm_epilogue_corr(device, shapes)
 
     _warm_recurrent_t1_cache(worker, device, shapes)
