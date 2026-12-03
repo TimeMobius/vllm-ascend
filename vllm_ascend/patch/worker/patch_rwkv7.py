@@ -1435,6 +1435,27 @@ def _patch_prefill_kk_recurrent():
     fused_recurrent_rwkv7 = rwkv7_module.fused_recurrent_rwkv7
     prefill_recurrent = rwkv7_module._rwkv7_prefill_recurrent
 
+    def _prefill_corr_used(self):
+        """Whether the epilogue takes the precomputed correction scale.
+
+        The corr kernel reads only ``(recurrent_output, v, correction_scale,
+        weight, bias, g)`` -- it never touches ``r`` or ``k`` -- so when it is
+        taken, materialising ``k_adj``/``kk`` inside the scan is dead work: two
+        masked stores per token-head in the hottest loop plus 84 MB of HBM
+        writes per layer.
+        """
+        if getattr(self, "_ascend_r_k_fp32", None) is None:
+            return False
+        if ops.rwkv7_lnx_rkvres_xg_with_corr is None:
+            return False
+        return bool(
+            getattr(
+                RWKV7Attention._finalize_attention_output,
+                "_ascend_accepts_corr",
+                False,
+            )
+        )
+
     def _fused_scan(self, r, w, k, v, a, **kwargs):
         return ops.rwkv7_kk_recurrent_fused(
             r.unsqueeze(0),
@@ -1498,6 +1519,7 @@ def _patch_prefill_kk_recurrent():
                 a,
                 initial_state=initial_state,
                 output_final_state=True,
+                write_pre=not _prefill_corr_used(self),
                 checkpoint_positions=block_boundary_positions,
                 checkpoint_offsets=checkpoint_offsets,
                 output_checkpoint_states=True,
@@ -1569,6 +1591,7 @@ def _patch_prefill_kk_recurrent():
                 a,
                 initial_state=initial_state,
                 output_final_state=True,
+                write_pre=not _prefill_corr_used(self),
                 cu_seqlens=query_start_loc,
                 checkpoint_positions=checkpoint_positions,
                 checkpoint_offsets=checkpoint_offsets,
@@ -1637,6 +1660,7 @@ def _patch_prefill_kk_recurrent():
                     None if recurrent_state is None else recurrent_state.to(torch.float32)
                 ),
                 output_final_state=True,
+                write_pre=not _prefill_corr_used(self),
                 cu_seqlens=query_start_loc,
             )
             recurrent_output = recurrent_output.squeeze(0)
