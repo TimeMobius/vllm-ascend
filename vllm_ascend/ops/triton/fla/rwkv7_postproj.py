@@ -39,6 +39,16 @@ from vllm_ascend.ops.triton.triton_utils import (
 )
 
 _ELEMENTWISE_BLOCK = 1024
+# The FFN activation is a pure 1-read/1-write pass over [tokens, intermediate]
+# (85 MiB per launch at 4096 tokens), so its throughput is a vector width
+# question, not an arithmetic one. 8192 elements per program loop iteration
+# measured 1587 GB/s against 544 GB/s at 1024; 16384 does not compile (the
+# kernel needs 2.64 Mbit of UB while 1.57 Mbit are available, because the fp32
+# load buffer, the store buffer and the compiler's multi-buffering all scale
+# with the block). It is deliberately not the shared _ELEMENTWISE_BLOCK: the
+# gates/cast4 kernels carry up to six tensors per program and would overflow
+# UB at this width.
+_SQRELU_BLOCK = 8192
 
 
 @triton.jit
@@ -237,8 +247,8 @@ def _pick_row_tile(hidden_size: int) -> int:
     return 0
 
 
-def _launch_grid(numel: int) -> tuple[int, int]:
-    num_blocks = (numel + _ELEMENTWISE_BLOCK - 1) // _ELEMENTWISE_BLOCK
+def _launch_grid(numel: int, block: int = _ELEMENTWISE_BLOCK) -> tuple[int, int]:
+    num_blocks = (numel + block - 1) // block
     init_device_properties_triton()
     return min(num_blocks, get_vectorcore_num()), num_blocks
 
@@ -363,12 +373,12 @@ def rwkv7_sqrelu(x: torch.Tensor) -> torch.Tensor:
         return rwkv7_sqrelu_reference(x)
     flat = x.reshape(-1)
     out = torch.empty_like(flat)
-    grid, _ = _launch_grid(flat.numel())
+    grid, _ = _launch_grid(flat.numel(), _SQRELU_BLOCK)
     rwkv7_sqrelu_fwd_kernel[(grid,)](
         x=flat,
         out=out,
         numel=flat.numel(),
-        BLOCK_SIZE=_ELEMENTWISE_BLOCK,
+        BLOCK_SIZE=_SQRELU_BLOCK,
         num_warps=4,
     )
     return out.view(x.shape)
