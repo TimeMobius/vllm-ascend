@@ -131,3 +131,15 @@
 说明：这是当前 `decode ACL graph + eager prefill` 配置的对外基线（比本地 v0.3.12 旧数据略高，
 因为 harness 版本/参数不同）。quanheng 已改为轻量配置以便快速回归；
 原配置备份在 9.124 的 `/root/qh_restore.sh`，需要恢复原 512-token/8 档位时执行它。
+
+### 构建尝试记录（2026-12-04 00:10）
+
+手动跑 `prepare.sh` 想把 `rwkv7_alt_recurrent` 生成进主构建的 `binary/ascend310p/src`，多次尝试：
+- 单算子列表 → `CMake Error: No SOURCES given to target: opgraph_transformer`（opgraph 目标需要其它算子提供源）；
+- 5 算子列表（`::` 分隔，符合 `convert_string` 语义）→ 仍是同一错误；
+- 绝对路径修正后不再报"source dir 不存在"，但 opgraph 空源问题未解。
+
+下一步有两个方向：
+1. 在主构建里保留 4 算子配置，仅把 rwkv7 的 `src` 目录**手工补**进 `binary/ascend310p/src/` 后跑 custom-package 的 kernel 打包目标；
+2. 换到 `quay.io/ascend/vllm-ascend:nightly-main-310p` 容器内构建（该镜像的 CANN/torch_npu 组合已验证能生成 20 个算子），
+   把本仓库挂载进去只编扩展 + 自定义算子。
