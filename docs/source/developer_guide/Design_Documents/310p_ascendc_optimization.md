@@ -50,3 +50,16 @@
 - 每个算子都有与参考实现对比的数值测试；
 - 性能提升以 quanheng 数据为准（同一 MAX_TOKENS / 并发档位）；
 - 正确性以真实模型输出抽检 + 现有 e2e 测试为准。
+
+## 进展更新：构建已打通（2026-12-03）
+
+- **构建卡死已解除**：之前停在 `[93/108] ChunkGatedDeltaRuleFwdHVllm`，实测 protobuf 子构建其实已完成；
+  用 `ninja -C csrc/build -j 8` 续跑，**25/25 通过（exit 0）**，随后 `python setup.py build_ext --inplace`
+  也成功（`BUILD2_EXIT=0`）并安装新的 `vllm_ascend_C.cpython-312-…so`。
+  建议以后构建固定用 `-j 8`（之前 `-j 192` 在符号生成阶段互相抢锁，看起来像卡死）。
+- **仍未开放到 310P**：`torch.ops._C_ascend` 依然只有 `name`；且 `csrc/build/binary/ascend310p/gen`
+  只生成了 **20 个** 算子，其中**没有 rwkv7**。下一步要查 `add_op_to_compiled_list` 的实际输出，
+  确认 `rwkv7_alt_recurrent` 为何未进入 310P 的编译清单，再补 310P 注册（`csrc/torch_binding.cpp` 的
+  `#ifdef ASCEND_PLATFORM_310P` 块）与 adapter include。
+- **环境变化**：重启后 NPU 单卡显存显示 **21.5 GB**（重启前 44 GB），服务已按新容量用 `UTIL=0.75` 起在 chip1。
+- **NFS**：`/hikscale` 需要用 `vers=4.1` 挂载（默认版本被服务端拒绝），已放 `/root/mount-hikscale.sh`。
