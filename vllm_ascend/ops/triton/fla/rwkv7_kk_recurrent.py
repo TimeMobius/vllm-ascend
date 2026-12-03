@@ -82,6 +82,8 @@ if HAS_TRITON:
         STORE_FINAL_STATE: tl.constexpr,
         STORE_CHECKPOINT_STATE: tl.constexpr,
         IS_VARLEN: tl.constexpr,
+        SCALE_ONE: tl.constexpr,
+        EPS_DEFAULT: tl.constexpr,
     ):
         """One program per (value block, sequence * head).
 
@@ -140,7 +142,14 @@ if HAS_TRITON:
             ).to(tl.int64)
 
         for t in range(0, T):
-            b_r = tl.load(p_r, mask=mask_k, other=0).to(tl.float32) * scale
+            if SCALE_ONE:
+                # ``scale`` is the model's 1.0: dropping the multiply removes a
+                # lane-wise vector op (and its sync) from every token.  We only
+                # take this path when the caller's ``scale`` is exactly 1.0, so
+                # ``x * 1.0 == x`` bitwise.
+                b_r = tl.load(p_r, mask=mask_k, other=0).to(tl.float32)
+            else:
+                b_r = tl.load(p_r, mask=mask_k, other=0).to(tl.float32) * scale
             b_w = tl.load(p_w, mask=mask_k, other=0).to(tl.float32)
             b_k_raw = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
             b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
@@ -148,7 +157,12 @@ if HAS_TRITON:
 
             # --- rwkv7_kk_pre, evaluated in-register ---
             b_kk_raw = b_k_raw * b_k_k
-            b_rstd = tl.rsqrt(tl.sum(b_kk_raw * b_kk_raw, axis=0) + eps)
+            if EPS_DEFAULT:
+                # Same value, but a literal keeps the ``eps`` add off the
+                # scalar-operand path; the default is what ``kk_pre`` uses.
+                b_rstd = tl.rsqrt(tl.sum(b_kk_raw * b_kk_raw, axis=0) + 1e-12)
+            else:
+                b_rstd = tl.rsqrt(tl.sum(b_kk_raw * b_kk_raw, axis=0) + eps)
             b_kk = b_kk_raw * b_rstd
             b_k = b_k_raw * (1.0 + (b_a - 1.0) * b_k_a)
             if WRITE_PRE:
@@ -355,6 +369,11 @@ def rwkv7_kk_recurrent_fused(
         BV=BV,
         WRITE_PRE=write_pre,
         WRITE_CORR=r_k is not None,
+        # Specialise the two scalar operands that are constant in every serving
+        # call: ``scale`` is 1.0 and ``eps`` is the ``kk_pre`` default, and both
+        # cost a scalar-operand vector op per token when left dynamic.
+        SCALE_ONE=scale == 1.0,
+        EPS_DEFAULT=eps == 1e-12,
         num_warps=4,
         num_stages=3,
     )
