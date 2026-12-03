@@ -112,3 +112,22 @@
 1. 在 `csrc/build/binary/ascend310p/src/` 下补 `rwkv7_alt_recurrent`（可从 scratch 目录拷）；
 2. 重新 configure 主构建并跑 custom-package 的 kernel/package 目标，确认 `gen/` 出现 rwkv7；
 3. 同时写 `rwkv7_alt_recurrent_torch_adpt.cpp` + 310P 注册块，一起编译验证。
+
+## 基线（9.124 quanheng v0.4.2 → QueQiao b742 → 310P :8102）
+
+310P 服务已注册到 9.124 的 QueQiao（模型名 `310p-xk3b-graph`，上游 `http://192.168.9.91:8102/v1`，
+`model_rewrite` 到 `xiaoke5-3b`），配置热加载生效，链路已验证（返回 `中国`）。
+
+用 9.124 的 quanheng 跑基线（`MAX_TOKENS=128`、`REQUESTS_PER_LEVEL=4`、`QUESTIONS_PER_RUN=4`、
+并发 1/4/8/16，走网关）：
+
+| 并发 | 聚合 TPS | TTFT | 错误 |
+|---|---|---|---|
+| C1 | **14.8** | 2225 ms | 0 |
+| C4 | **31.0** | 8562 ms | 0 |
+| C8 | **41.1** | 15039 ms | 0 |
+| C16 | **44.6** | 28701 ms | 0 |
+
+说明：这是当前 `decode ACL graph + eager prefill` 配置的对外基线（比本地 v0.3.12 旧数据略高，
+因为 harness 版本/参数不同）。quanheng 已改为轻量配置以便快速回归；
+原配置备份在 9.124 的 `/root/qh_restore.sh`，需要恢复原 512-token/8 档位时执行它。
