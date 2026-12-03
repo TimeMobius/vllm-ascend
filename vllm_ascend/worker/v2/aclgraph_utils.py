@@ -234,6 +234,47 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 or num_reqs > rows
                 or not (token_padding or num_reqs == rows)
             )
+            if downgrade and (
+                not token_padding
+                and uniform_token_count is None
+                and rwkv7_prefill_graph.pure_prefill()
+            ):
+                # The batch exactly fills its bucket, so the captured graph has
+                # no padded row to absorb the zero-length metadata rows and the
+                # gate above refuses it. Step up to the next captured bucket: the
+                # batch is then genuinely shorter than the graph it replays, which
+                # is the case the gate accepts. Without this an exact-size prefill
+                # falls back to the eager block, measured at 187 ms for the same
+                # shape a graph replays in about 10 ms.
+                for wider in self.capture_sizes:
+                    if wider <= num_tokens:
+                        continue
+                    wider_desc = super().dispatch(
+                        num_reqs,
+                        wider,
+                        uniform_token_count,
+                        num_active_loras,
+                        max_query_len,
+                        num_ubatches,
+                    )
+                    if wider_desc.cg_mode != CUDAGraphMode.PIECEWISE:
+                        continue
+                    wider_rows = rwkv7_prefill_graph.rows_for_bucket(
+                        wider_desc.num_tokens, self.max_num_reqs
+                    )
+                    if num_reqs <= wider_rows and num_tokens < wider_desc.num_tokens:
+                        rwkv7_prefill_graph.debug(
+                            "dispatch-widen",
+                            "rwkv7 prefill dispatch: exact-size batch widened "
+                            "%s -> %s/%s (num_reqs=%s rows=%s)",
+                            num_tokens,
+                            wider_desc.cg_mode.name,
+                            wider_desc.num_tokens,
+                            num_reqs,
+                            wider_rows,
+                        )
+                        return wider_desc
+                    break
             if downgrade:
                 rwkv7_prefill_graph.debug(
                     "dispatch-downgrade",

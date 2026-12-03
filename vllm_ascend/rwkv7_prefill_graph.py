@@ -165,14 +165,29 @@ def debug(key: str, message: str, *args: object) -> None:
 MAX_GRAPH_ROWS: Final[int] = envs.VLLM_ASCEND_RWKV7_PREFILL_MAX_ROWS
 
 
+#: Buckets at or below this width are captured with a single request row.
+#: A cold prefill is split at the reusable block boundary, so its tail is at
+#: most one block wide (16 tokens). When a prompt length is a multiple of the
+#: block size that tail exactly fills the smallest bucket, and the replay gate
+#: then refuses it: an exact-size batch has no padding, and with the usual
+#: ``bucket // 2`` rows its single request is narrower than the captured row
+#: width. The tail consequently ran eagerly -- measured at 187 ms against 10 ms
+#: for the same shape replayed. One row makes the exact-size single-request
+#: tail compatible, and nothing is lost: a 16-token batch spread over several
+#: requests could not replay before either.
+_SINGLE_ROW_BUCKET_MAX: Final[int] = 16
+
+
 def rows_for_bucket(bucket: int, max_num_reqs: int) -> int:
     """Number of request rows a captured prefill bucket is built with.
 
     Two tokens per dummy request keeps the capture batch on the block's
     prefill branch, so the row count is bounded by half the bucket and by
-    :data:`MAX_GRAPH_ROWS`.
+    :data:`MAX_GRAPH_ROWS`. The smallest bucket keeps one row instead, for the
+    exact-size tail described at :data:`_SINGLE_ROW_BUCKET_MAX`.
     """
-    return min(max(bucket // 2, 1), max_num_reqs, MAX_GRAPH_ROWS)
+    rows = 1 if bucket <= _SINGLE_ROW_BUCKET_MAX else max(bucket // 2, 1)
+    return min(rows, max_num_reqs, MAX_GRAPH_ROWS)
 
 
 _step_logs = 0
