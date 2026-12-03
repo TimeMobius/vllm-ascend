@@ -63,3 +63,35 @@
   `#ifdef ASCEND_PLATFORM_310P` 块）与 adapter include。
 - **环境变化**：重启后 NPU 单卡显存显示 **21.5 GB**（重启前 44 GB），服务已按新容量用 `UTIL=0.75` 起在 chip1。
 - **NFS**：`/hikscale` 需要用 `vers=4.1` 挂载（默认版本被服务端拒绝），已放 `/root/mount-hikscale.sh`。
+
+## 进展更新 2：构建打通后的实际障碍（2026-12-03 23:30）
+
+已确认的三层障碍，按顺序：
+
+1. **算子清单被缓存锁死**。`csrc/build/CMakeCache.txt` 与 `prepare_build` 里
+   `ASCEND_OP_NAME` 都是 4 个算子的白名单（`causal_conv1d_v310;recurrent_gated_delta_rule_v310;
+   chunk_fwd_o_vllm;chunk_gated_delta_rule_fwd_h_vllm`），`rwkv7_alt_recurrent` 不在其中。
+   手动 `cmake -DASCEND_OP_NAME="...;rwkv7_alt_recurrent"` 后：
+   - 外层 `COMPILED_OPS` 能更新、op_host/tiling 会编译；
+   - 但 `csrc/build/binary/ascend310p/src/` 仍只生成 4 个 op 目录（`prepare.sh` 在 configure 期
+     通过 `execute_process` 调用，会跳过已存在目录；删掉 src 重配也仍是 4 个），
+     **kernel 二进制始终没生成**。
+2. **torch adapter 只有声明没有实现**。`csrc/attention/rwkv7_alt_recurrent/rwkv7_alt_recurrent_torch_adpt.h`
+   声明了 `vllm_ascend::npu_rwkv7_alt_recurrent`，但**所有分支都没有它的定义**
+   （`git grep` 仅命中头文件与 `torch_binding.cpp`）。要启用必须先写这个 adapter（两段式 aclnn 调用），
+   否则 `ops.impl(..., &func)` 链接不过。
+3. **310P 注册块为空**。`csrc/torch_binding.cpp` 的 `#ifdef ASCEND_PLATFORM_310P` 块里没有任何 rwkv 算子；
+   adapter 头文件的 include 还位于 `#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS`（310P 不定义该宏）内。
+
+**已确认的好消息**：
+- `rwkv7_alt_recurrent` 的 **op_host + tiling 能为 ascend310p 编译通过**（只有 unused-parameter 告警）；
+- 已生成 `csrc/build/impl/dynamic/rwkv7_alt_recurrent.py`（TBE/dynamic 实现），
+  说明可以走"单算子 kernel 构建"路线（`opc`/`msopgen` 直接编 `.o`+json），绕过整包 prepare.sh。
+
+**下一轮具体动作**：
+1. 用单算子路径编译 kernel：对 `csrc/build/binary/ascend310p/src/<op>` 拷入 rwkv7 目录后单独跑 opc；
+   或直接调 `opc` 用 `csrc/attention/rwkv7_alt_recurrent/op_kernel/rwkv7_alt_recurrent.cpp` + tiling 生成 bin；
+2. 写 `rwkv7_alt_recurrent_torch_adpt.cpp`（aclnn 两段式：GetWorkspaceSize / 执行），加进
+   `CMakeLists.txt` 的 `VLLM_ASCEND_SRC` glob；
+3. 在 310P 注册块加 `ops.def/impl`，并把 adapter include 挪出宏；
+4. 重建扩展 → 验证 `torch.ops._C_ascend.npu_rwkv7_alt_recurrent` 存在 → 与参考实现比数值。
