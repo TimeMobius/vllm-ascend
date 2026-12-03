@@ -565,29 +565,34 @@ def rwkv7_lnx_rkvres_xg_with_corr(
         (num_tokens, num_heads * head_v_dim), device=g.device, dtype=output_dtype
     )
     init_device_properties_triton()
-    grid_rows = triton.cdiv(total_rows, effective_rows)
-    grid = (min(grid_rows, MAX_GRID_DIM),)
-    fast_launch(
-        rwkv7_lnx_rkvres_xg_corr_fwd_kernel,
-        grid,
-        (
-            recurrent_output,
-            v,
-            corr_scale,
-            weight,
-            bias,
-            g,
-            out,
-            0,
-            total_rows,
-            num_heads,
-            head_v_dim,
-            eps,
-            effective_rows,
-            block_v,
-        ),
-        num_warps=4,
-    )
+    # One launch per MAX_GRID_DIM programs, as ``rwkv7_lnx_rkvres_xg`` does: a
+    # single capped grid silently leaves every row past
+    # ``MAX_GRID_DIM * effective_rows`` unwritten, which is 13107 tokens at
+    # ROWS=8 and 1638 tokens at ROWS=1.
+    chunk = MAX_GRID_DIM * effective_rows
+    for row_start in range(0, total_rows, chunk):
+        chunk_rows = min(chunk, total_rows - row_start)
+        fast_launch(
+            rwkv7_lnx_rkvres_xg_corr_fwd_kernel,
+            (triton.cdiv(chunk_rows, effective_rows),),
+            (
+                recurrent_output,
+                v,
+                corr_scale,
+                weight,
+                bias,
+                g,
+                out,
+                row_start,
+                chunk_rows,
+                num_heads,
+                head_v_dim,
+                eps,
+                effective_rows,
+                block_v,
+            ),
+            num_warps=4,
+        )
     return out
 
 
