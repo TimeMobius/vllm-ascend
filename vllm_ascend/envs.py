@@ -149,6 +149,26 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_RWKV7_FAST_LAUNCH": lambda: int(
         os.getenv("VLLM_ASCEND_RWKV7_FAST_LAUNCH", "1")
     ),
+    # RWKV7 prefill epilogue implementation for A/B runs and triage. 0
+    # (default): dispatch on size -- head-fixed three-launch path from
+    # EPILOGUE_ROWS_LARGE_MIN_ROWS rows up, scalar-row kernel below. 1: force
+    # the scalar-row kernel everywhere, which is the pre-change baseline and
+    # the only way to profile it against the new one on one server.
+    "VLLM_ASCEND_RWKV7_EPILOGUE_LEGACY": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_EPILOGUE_LEGACY", "0")
+    ),
+    # RWKV7 prefill epilogue launch shape (the corr path). 0 (default): three
+    # launches -- head-fixed statistics, per-row scalar rsqrt, head-fixed
+    # apply -- which is bit-identical to the scalar-row kernel. 1: one fused
+    # launch that takes the rsqrt on the multi-element variance tile, which is
+    # 6.9x faster per launch (113us vs 780us at T=4096/H=40) but differs from
+    # the reference by 1 ulp in 39 of 10485760 bf16 outputs (the two rsqrt
+    # lowerings are distinct hardware approximations, neither correctly
+    # rounded). Opt-in only: never enable it without re-running the cold-vs-hit
+    # logprob verification and the greedy set.
+    "VLLM_ASCEND_RWKV7_EPILOGUE_SINGLE_KERNEL": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_EPILOGUE_SINGLE_KERNEL", "0")
+    ),
     # RWKV7 group-norm implementation. 0 (default, auto): reference
     # mean/var/affine decomposition on 310P, where the fused group_norm
     # kernel leaves part of the output buffer unwritten; fused F.group_norm

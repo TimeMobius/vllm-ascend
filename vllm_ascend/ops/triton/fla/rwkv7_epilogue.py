@@ -26,6 +26,7 @@ from typing import Final
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend import envs
 from vllm_ascend.ops.triton.fast_launch import fast_launch
 from vllm_ascend.ops.triton.triton_utils import (
     get_vectorcore_num,
@@ -459,6 +460,55 @@ def rwkv7_lnx_rkvres_xg_corr_apply_kernel(
     tl.store(out + base, (y * g_vals).to(out.dtype.element_ty), mask=row_mask)
 
 
+@triton.jit(do_not_specialize=["eps"])
+def rwkv7_lnx_rkvres_xg_corr_fused_kernel(
+    recurrent_output,
+    v,
+    corr_scale,
+    weight,
+    bias,
+    g,
+    out,
+    num_tokens,
+    eps,
+    NUM_HEADS: tl.constexpr,
+    HEAD_V: tl.constexpr,
+    TOKENS: tl.constexpr,
+):
+    """Optional single-launch variant: in-tile statistics and tile rsqrt.
+
+    Same layout and same expression as the three-launch path, but ``rstd``
+    comes from ``tl.rsqrt`` on the multi-element variance tile. That is 6.9x
+    faster per launch (113 us vs 780 us at T=4096/H=40) and differs from the
+    reference by 1 ulp in 39 of 10485760 bf16 outputs, so it stays behind
+    ``VLLM_ASCEND_RWKV7_EPILOGUE_SINGLE_KERNEL`` and is off by default.
+    """
+    token_blk = tl.program_id(0)
+    head = tl.program_id(1)
+
+    tokens = token_blk * TOKENS + tl.arange(0, TOKENS)
+    valid = tokens < num_tokens
+    lanes = tl.arange(0, HEAD_V)
+    rows = tokens * NUM_HEADS + head
+    base = rows[:, None] * HEAD_V + lanes[None, :]
+    row_mask = valid[:, None]
+
+    x_vals = tl.load(recurrent_output + base, mask=row_mask, other=0.0).to(tl.float32)
+    mean = tl.sum(x_vals, axis=1) / HEAD_V
+    centered = tl.where(row_mask, x_vals - mean[:, None], 0.0)
+    var = tl.sum(centered * centered, axis=1) / HEAD_V
+    rstd = tl.rsqrt(var + eps)
+
+    weight_vals = tl.load(weight + head * HEAD_V + lanes).to(tl.float32)
+    bias_vals = tl.load(bias + head * HEAD_V + lanes).to(tl.float32)
+    v_vals = tl.load(v + base, mask=row_mask, other=0.0).to(tl.float32)
+    g_vals = tl.load(g + base, mask=row_mask, other=0.0).to(tl.float32)
+    correction_scale = tl.load(corr_scale + rows, mask=valid, other=0.0).to(tl.float32)
+
+    y = centered * rstd[:, None] * weight_vals[None, :] + bias_vals[None, :] + correction_scale[:, None] * v_vals
+    tl.store(out + base, (y * g_vals).to(out.dtype.element_ty), mask=row_mask)
+
+
 def rwkv7_lnx_rkvres_xg_with_corr(
     recurrent_output: torch.Tensor,
     v: torch.Tensor,
@@ -492,7 +542,8 @@ def rwkv7_lnx_rkvres_xg_with_corr(
     # scalar-row kernel.
     rstd_blocks = triton.cdiv(total_rows, _EPILOGUE_RSTD_BLOCK * _EPILOGUE_RSTD_STEPS)
     if (
-        block_v == head_v_dim
+        not envs.VLLM_ASCEND_RWKV7_EPILOGUE_LEGACY
+        and block_v == head_v_dim
         and num_tokens > 0
         and num_heads > 0
         and total_rows >= _EPILOGUE_HEAD_MIN_ROWS
@@ -559,8 +610,10 @@ def _rwkv7_lnx_rkvres_xg_with_corr_head_fixed(
 ) -> torch.Tensor:
     """Head-fixed prefill epilogue: one program per token block and head.
 
-    Three launches (statistics, scalar rsqrt, apply) so the result is
-    bit-identical to the scalar-row kernel.
+    Three launches by default (statistics, scalar rsqrt, apply) so the result
+    is bit-identical to the scalar-row kernel;
+    ``VLLM_ASCEND_RWKV7_EPILOGUE_SINGLE_KERNEL`` collapses them into one and
+    trades 39 of 10485760 bf16 outputs at 1 ulp for 6.9x per launch.
     """
     num_tokens, num_heads, _ = recurrent_output.shape
     total_rows = num_tokens * num_heads
@@ -570,6 +623,27 @@ def _rwkv7_lnx_rkvres_xg_with_corr_head_fixed(
     init_device_properties_triton()
     tokens = _EPILOGUE_HEAD_TOKENS
     grid = (triton.cdiv(num_tokens, tokens), num_heads)
+    if envs.VLLM_ASCEND_RWKV7_EPILOGUE_SINGLE_KERNEL:
+        fast_launch(
+            rwkv7_lnx_rkvres_xg_corr_fused_kernel,
+            grid,
+            (
+                recurrent_output,
+                v,
+                corr_scale,
+                weight,
+                bias,
+                g,
+                out,
+                num_tokens,
+                eps,
+                num_heads,
+                head_v_dim,
+                tokens,
+            ),
+            num_warps=4,
+        )
+        return out
     mean = torch.empty(total_rows, device=g.device, dtype=torch.float32)
     var = torch.empty(total_rows, device=g.device, dtype=torch.float32)
     rstd = torch.empty(total_rows, device=g.device, dtype=torch.float32)
