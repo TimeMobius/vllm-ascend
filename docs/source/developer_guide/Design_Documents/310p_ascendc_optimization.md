@@ -95,3 +95,20 @@
    `CMakeLists.txt` 的 `VLLM_ASCEND_SRC` glob；
 3. 在 310P 注册块加 `ops.def/impl`，并把 adapter include 挪出宏；
 4. 重建扩展 → 验证 `torch.ops._C_ascend.npu_rwkv7_alt_recurrent` 存在 → 与参考实现比数值。
+
+## 进展更新 3：单算子 prepare 可跑通，kernel 目标仍是空壳（2026-12-03 23:45）
+
+- 在独立目录 `/mnt/data/build/prep_rwkv7` 只带 `-DASCEND_OP_NAME=rwkv7_alt_recurrent`
+  跑 `cmake -DPREPARE_BUILD=ON` + `make prepare_build`，**成功**生成
+  `attention/rwkv7_alt_recurrent/op_host` 与 `impl/dynamic/rwkv7_alt_recurrent.py`；
+  说明"只编一个算子"的脚手架路径可用。
+- 但该目录的 `make ops_transformer_kernel` 返回 0、`binary/ascend310p/gen` 仍为空——
+  kernel 目标在 PREPARE 模式下是空壳；真正的 kernel 二进制由主构建的 custom-package 流程
+  （`csrc/build/binary/ascend310p/gen`，目前 20 个文件对应 4 个算子）生成。
+- 主构建的 `ASCEND_OP_NAME` 缓存会被后续 `setup.py build_ext` 重置回 4 算子白名单，
+  因此"手动加 rwkv7 再 ninja"的做法不持久。
+
+**下一轮（更直接）**：把 rwkv7 的 op 目录纳入主构建的 custom-package 流程：
+1. 在 `csrc/build/binary/ascend310p/src/` 下补 `rwkv7_alt_recurrent`（可从 scratch 目录拷）；
+2. 重新 configure 主构建并跑 custom-package 的 kernel/package 目标，确认 `gen/` 出现 rwkv7；
+3. 同时写 `rwkv7_alt_recurrent_torch_adpt.cpp` + 310P 注册块，一起编译验证。
