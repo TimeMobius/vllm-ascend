@@ -2198,14 +2198,13 @@ class RWKV7Block(nn.Module, MambaBase):
                 and self.kv_cache[1].stride(3) == 1
                 and decode_slot_ids.numel() == attn_metadata.num_decode_tokens
             )
+            # A row whose request has no tokens before this step (seq_len 1)
+            # must start from zero state; it reaches the decode path when the
+            # whole prompt is a single token. Both decode branches below read
+            # state, so the rule is computed once here.
+            decode_seq_lens = attn_metadata.seq_lens[: attn_metadata.num_decode_tokens]
+            decode_has_init = decode_seq_lens > 1
             if can_use_cache_recurrent:
-                # A row whose request has no tokens before this step (seq_len 1)
-                # must start from zero state; it reaches the decode path when the
-                # whole prompt is a single token.
-                decode_seq_lens = attn_metadata.seq_lens[
-                    : attn_metadata.num_decode_tokens
-                ]
-                decode_has_init = decode_seq_lens > 1
                 direct_shift = bool(envs.VLLM_ASCEND_RWKV7_SHIFT_CACHE_DIRECT)
                 if direct_shift:
                     attn_shift = ffn_shift = None
@@ -2233,7 +2232,11 @@ class RWKV7Block(nn.Module, MambaBase):
                     )
                 )
             else:
-                states = self._get_kv_states(decode_slot_ids)
+                # This branch keeps one state row per request and is used when
+                # the fused persistent-cache path declines the batch. A request
+                # whose prompt was a single token still has no state to resume
+                # from, so the zero-state rule has to apply here as well.
+                states = self._get_kv_states(decode_slot_ids, decode_has_init)
                 out, vf_out, attn_shift, recurrent, ffn_shift = self._run_decode_batch(
                     hidden_states[: attn_metadata.num_decode_tokens],
                     None if v_first is None else v_first[: attn_metadata.num_decode_tokens],

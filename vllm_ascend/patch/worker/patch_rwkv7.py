@@ -2177,7 +2177,12 @@ def _can_use_kk_pre_folded_decode(
         return False
     if k.ndim != 3 or k.shape != a.shape:
         return False
-    if v.ndim != 3 or v.dtype != torch.float32:
+    # ``v`` may still be the model dtype here. The consuming kernel upcasts it
+    # in-register, exactly as the gates chain used to via a separate cast, and
+    # its own guard accepts those dtypes; requiring fp32 rejected every tensor
+    # parallel degree whose gates path leaves ``v`` in bf16, which silently
+    # dropped the whole decode batch onto the slow fallback (TP4 measured).
+    if v.ndim != 3 or v.dtype not in _FUSED_DECODE_DTYPES:
         return False
     if v.shape[0] != k.shape[0] or v.shape[1] != k.shape[1]:
         return False
