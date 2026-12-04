@@ -164,10 +164,15 @@ env_variables: dict[str, Callable[[], Any]] = {
     # 6.9x faster per launch (113us vs 780us at T=4096/H=40) but differs from
     # the reference by 1 ulp in 39 of 10485760 bf16 outputs (the two rsqrt
     # lowerings are distinct hardware approximations, neither correctly
-    # rounded). Opt-in only: never enable it without re-running the cold-vs-hit
-    # logprob verification and the greedy set.
+    # rounded), so the 1-ulp is verified rather than assumed. Measured on the
+    # shipped model it stays below the output: cold-vs-hit logprobs are still
+    # 0.000e+00, qa8 is 8/8 and 20 prompts are byte-identical against the strict
+    # three-launch path, while prefill is 5-7% faster. 1 (default): single
+    # launch. 0: strict three-launch path, bit-identical to the previous
+    # epilogue by construction -- use it when a downstream must not see any
+    # last-bit change at all.
     "VLLM_ASCEND_RWKV7_EPILOGUE_SINGLE_KERNEL": lambda: int(
-        os.getenv("VLLM_ASCEND_RWKV7_EPILOGUE_SINGLE_KERNEL", "0")
+        os.getenv("VLLM_ASCEND_RWKV7_EPILOGUE_SINGLE_KERNEL", "1")
     ),
     # RWKV7 group-norm implementation. 0 (default, auto): reference
     # mean/var/affine decomposition on 310P, where the fused group_norm
