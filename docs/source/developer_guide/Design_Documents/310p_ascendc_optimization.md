@@ -164,3 +164,23 @@ chunk_gated_delta_rule_fwd_h_vllm）。所以无论怎么改 CMake 缓存，`rwk
    同时把 adapter 的 include 移出 `VLLM_ENABLE_ATB_AND_DIRECT_KERNELS`；
 3. 重建扩展 → 验证 `hasattr(torch.ops._C_ascend, "npu_rwkv7_alt_recurrent")`；
 4. 与 `fused_recurrent_rwkv7_ref` 做数值对比（目标 <1e-5），再开 `RWKV7_RECURRENT_BACKEND=ascendc` 测性能。
+
+### 最后一公里：kernel 编译配置未生成（2026-12-04 04:00）
+
+现状：op 已能构建/打包/注册，`torch.ops._C_ascend.npu_rwkv7_alt_recurrent` 可调用，但调用报
+`Config_Error(EZ1013) ... JSON configuration file of operator aclnnRWKV7AltRecurrent_ ... is missing`。
+
+排查结果：
+- 包内 `op_impl/ai_core/tbe/kernel/ascend310p/` 只有 4 个算子（共 10 个 json），无 rwkv7；
+- kernel 参数由 `ascendc_bin_param_build.py` 读 `aic-ascend310p-ops-info.ini` 生成，
+  而 **main ini 只有 1 个算子、exc ini 有 3 个，均无 RWKV7AltRecurrent**；
+- 手动把 `src/rwkv7_alt_recurrent`（CMakeLists + op_kernel + RWKV7AltRecurrent.py）补进
+  `binary/ascend310p/src` 并重配/重编（CFG6/NINJA6 均 0），gen 目录仍无 rwkv7 产物 ——
+  ini 的生成发生在更早阶段（从 op def 扫描），不读 src 目录。
+
+**下一轮方案（两条，按成本排序）**：
+1. 手写 `[RWKV7AltRecurrent]` 的 ini 条目（照 `ChunkFwdOVllm` 的格式，输入/输出名与 dtype 从
+   `rwkv7_alt_recurrent_def.cpp` 抄），然后跑 `ascendc_bin_param_build.py` + `opc` 编译，产出 `.json/.o`
+   并安放到 vendor kernel 目录；
+2. 或找到 ini 生成器（`gen_ops_info.cmake` 上游）往 `OP_INFO_LIST` 里补我们的 op，
+   使其在正常 configure 时被收录。
