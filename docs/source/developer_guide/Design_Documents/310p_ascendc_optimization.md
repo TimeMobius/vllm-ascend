@@ -184,3 +184,20 @@ chunk_gated_delta_rule_fwd_h_vllm）。所以无论怎么改 CMake 缓存，`rwk
    并安放到 vendor kernel 目录；
 2. 或找到 ini 生成器（`gen_ops_info.cmake` 上游）往 `OP_INFO_LIST` 里补我们的 op，
    使其在正常 configure 时被收录。
+
+## 进展更新 4：kernel 参数与 ini 已能生成，opc 仍静默无产物（2026-12-04 14:20）
+
+- 给 `rwkv7_alt_recurrent_def.cpp` 补了 `AICore().AddConfig("ascend310p", aicConfig)`（原先只有 910b/910_93/950，
+  这就是 310P ini 里没有该算子的直接原因）。
+- 手写 ini 条目后，`ascendc_bin_param_build.py` **成功生成**
+  `RWKV7AltRecurrent_de8916..._param.json` 与 `RWKV7AltRecurrent--0.sh`（7 输入 1 可选 2 输出，float32/ND）。
+- `opc` 编译仍不产出 `.json/.o`：脚本里 `--main_func=` 为空（`RWKV7AltRecurrent` → snake 名转换失败），
+  手动改成 `rwkv7_alt_recurrent` 后 opc 只打印 "Opc tool start working now" 便退出、无产物、无报错；
+  设 `ASCEND_CUSTOM_OPP_PATH` 指向 vendored custom_transformer 亦无变化。下一步需从 TBE 侧排查
+  （检查 opc 的 `--input_param` 字段完整性与 impl 发现路径）。
+
+## 附带的可量化结论（quanheng/探针）
+
+- `--max-num-batched-tokens` 从 8192 提到 **16384**：3400 字符 TTFT 从 ~59 s 变成 **90.6 s（更差）**，
+  说明更大的 prefill chunk 在当前 eager 循环下反而更慢。
+- `BATCH=2048` 的对照服务未能起来（引擎初始化失败，原因是显存/配置），待重测。
