@@ -201,3 +201,28 @@ chunk_gated_delta_rule_fwd_h_vllm）。所以无论怎么改 CMake 缓存，`rwk
 - `--max-num-batched-tokens` 从 8192 提到 **16384**：3400 字符 TTFT 从 ~59 s 变成 **90.6 s（更差）**，
   说明更大的 prefill chunk 在当前 eager 循环下反而更慢。
 - `BATCH=2048` 的对照服务未能起来（引擎初始化失败，原因是显存/配置），待重测。
+
+## 配置扫描结果（9.124 quanheng，MAX_TOKENS=512、10 请求/档、20 问/run）
+
+| 并发 | A: seqs32/32K | **B: seqs64/16K（已上线）** |
+|---|---|---|
+| C1 | 18.3 | 18.1 |
+| C2 | 28.7 | 30.0 |
+| C4 | 44.7 | **45.6** |
+| C8 | 61.4 | **62.8** |
+| C16 | 75.5 | **80.0** |
+| C32 | 94.7 | **97.2** |
+| C64 | （seqs32 上限，未跑） | **110.1** |
+| C128 | — | 105.9 |
+
+结论：`--max-num-seqs 64` 每档都略优、且能覆盖到 C64/C128（110 tok/s 峰值，err=0）。
+**生产已切到 B**：`MAXLEN=16384, SEQS=64, BATCH=8192, UTIL=0.75`，抓图 0.39 GiB，输出正确（`中国`）。
+
+## AscendC 结论（本轮收尾）
+
+- 310P 的 kernel 编译到达 `CompileStage.FATBIN`，因 `kernel_meta/<Op>_0.o` 缺失失败；
+  手动 `opc` 在 310P 上静默退出（build 环境能过 SOC 检查但 CCE 产物为空）。
+- 该算子看上去是按 910 的 AscendC 写的，310P 的 CCE 编译链未产出目标文件；
+  继续推进需要按 310P AscendC 规范改 kernel 或用华为工具链定位，属独立工程。
+- 为避免阻塞构建，已把 `rwkv7_alt_recurrent` 从 `build_aclnn.sh` 的 310P 清单与 def 的
+  `AddConfig("ascend310p")` 回退；**torch 注册保留**（不调用就不影响运行），构建恢复绿色（BUILD9_EXIT=0）。
