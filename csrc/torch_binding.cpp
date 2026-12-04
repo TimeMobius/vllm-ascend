@@ -2881,6 +2881,7 @@ std::tuple<at::Tensor, at::Tensor> LightningIndexer(
 } // namespace vllm_ascend
 
 #ifdef ASCEND_PLATFORM_310P
+#include "attention/rwkv7_alt_recurrent/rwkv7_alt_recurrent_torch_adpt.h"
 // Pybind on Ascend 310P
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
@@ -2890,6 +2891,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+
+    // AscendC RWKV7 recurrent step: fused state update + output projection.
+    ops.def(
+        "npu_rwkv7_alt_recurrent(Tensor r, "
+        "                         Tensor w, "
+        "                         Tensor k, "
+        "                         Tensor v, "
+        "                         Tensor kk, "
+        "                         Tensor a, "
+        "                         Tensor? initial_state=None) -> (Tensor out, Tensor final_state)");
+    ops.impl("npu_rwkv7_alt_recurrent", torch::kPrivateUse1,
+             &vllm_ascend::npu_rwkv7_alt_recurrent);
     ops.def(
         "npu_causal_conv1d_310(Tensor x, "
         "                         Tensor weight, "
