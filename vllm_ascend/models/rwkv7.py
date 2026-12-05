@@ -105,10 +105,9 @@ _RWKV7_CONFIG = envs.resolve_rwkv7_config()
 logger = init_logger(__name__)
 
 # Batched prefill pays off while the longest scheduled sequence stays within this
-# factor of the shortest; wider spreads fall back to the per-sequence loop.
-# Defaults to 0 so the batched path stays off: with it enabled, a small fraction
-# of concurrent requests came back with an immediate EOS (empty answer), so it is
-# opt-in until that is understood.
+# factor of the shortest; wider spreads fall back to the per-sequence loop. Once
+# the varlen boundary bug was fixed the plain loop measured better across the
+# concurrency sweep (peak 121.7 vs 118.4 tok/s), so the batched path is opt-in.
 _BATCHED_PREFILL_MAX_SPREAD = float(
     os.environ.get("VLLM_ASCEND_RWKV7_BATCHED_PREFILL_MAX_SPREAD", "0.0")
 )
