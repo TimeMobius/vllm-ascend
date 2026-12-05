@@ -291,3 +291,22 @@ host 侧边界检测等长后走快速路径（可用 `RWKV7_BATCHED_PREFILL_LOG
 
 因此默认容差取 **1.0（严格等长）**，保留 `VLLM_ASCEND_RWKV7_BATCHED_PREFILL_MAX_SPREAD`
 供实验；只有等长批（vLLM chunked prefill 调度后常见）才走批量路径。
+
+## 已定位的并发正确性问题（2026-12-05 13:00）
+
+现象：并发请求中**部分回复为空**（`finish_reason=stop`、`completion_tokens=1`，即首 token 就是 EOS）。
+
+复现（生产服务，8 并发、同一 `max_tokens`、prompt 取自 5 条中有重复）：
+```
+[0, 0, 55, 5, 0, 80, 0, 0]   # 5/8 空
+```
+对照：
+- 8 个**互不相同**的 prompt 并发 → 全部正常；
+- 8 个**完全相同**的 prompt 并发 → 全部正常；
+- 串行发送 → 全部正常；
+- 关掉批量 prefill（`..._MAX_SPREAD=0`）→ 仍会出现；
+- 换 `mamba_cache_mode=none` → 仍会出现（且**首轮冷启动**更容易触发，后续轮次干净）。
+
+结论：这是**引擎侧并发/状态槽竞争**的既有问题，与本轮的批量 prefill 改动无关
+（批量路径已默认关闭，问题依旧）。首轮冷批最易触发，建议生产启动后先发一批预热请求。
+后续计划：在 `mamba_cache_mode=align` 的槽位分配与首轮状态初始化处排查。
