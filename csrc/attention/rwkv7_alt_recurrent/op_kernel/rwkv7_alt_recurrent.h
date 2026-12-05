@@ -41,6 +41,10 @@ namespace RWKV7AltRecurrent {
 
 using namespace AscendC;
 constexpr int64_t kHeadDim = 64;
+// 310P caps the scalar stack frame at 16000 bytes. A full 64x64 fp32 state is
+// 16384 bytes on its own, so the value dimension is processed in halves of 32
+// rows (8 KiB per half) and the state never leaves the stack.
+constexpr int64_t kStateRows = 32;
 constexpr uint64_t BUFFER_NUM = 1;
 constexpr uint32_t REPEAT_LENGTH = 64;
 constexpr uint32_t MAX_REPEAT_TIME = 255;
@@ -118,38 +122,41 @@ public:
 private:
     __aicore__ inline void ProcessBatchHead(uint64_t batchIdx, uint64_t headIdx)
     {
-        float stateMatrix[kHeadDim][kHeadDim];
-        if (!hasInitialState_) {
-            for (int64_t vIdx = 0; vIdx < kHeadDim; ++vIdx) {
-                for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                    stateMatrix[vIdx][kIdx] = 0.0f;
-                }
-            }
-        } else {
-            uint64_t stateBase = ((batchIdx * numHeads_ + headIdx) * kHeadDim) * kHeadDim;
-            for (int64_t vIdx = 0; vIdx < kHeadDim; ++vIdx) {
-                for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                    uint64_t offset = stateBase + kIdx * kHeadDim + vIdx;
-                    stateMatrix[vIdx][kIdx] = initStateGm_.GetValue(offset);
+        for (int64_t vBlock = 0; vBlock < kHeadDim / kStateRows; ++vBlock) {
+            ProcessStateBlock(batchIdx, headIdx, vBlock);
+        }
+    }
+
+    __aicore__ inline void ProcessStateBlock(uint64_t batchIdx, uint64_t headIdx, int64_t vBlock)
+    {
+        float stateMatrix[kStateRows][kHeadDim];
+        const int64_t vStart = vBlock * kStateRows;
+        const uint64_t stateBase = ((batchIdx * numHeads_ + headIdx) * kHeadDim) * kHeadDim;
+        for (int64_t rowIdx = 0; rowIdx < kStateRows; ++rowIdx) {
+            for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
+                if (!hasInitialState_) {
+                    stateMatrix[rowIdx][kIdx] = 0.0f;
+                } else {
+                    uint64_t offset = stateBase + kIdx * kHeadDim + static_cast<uint64_t>(vStart + rowIdx);
+                    stateMatrix[rowIdx][kIdx] = static_cast<float>(initStateGm_.GetValue(offset));
                 }
             }
         }
 
         for (int64_t tokenIdx = 0; tokenIdx < seqLen_; ++tokenIdx) {
-            ProcessToken(batchIdx, headIdx, tokenIdx, stateMatrix);
+            ProcessToken(batchIdx, headIdx, tokenIdx, vStart, stateMatrix);
         }
 
-        uint64_t stateBase = ((batchIdx * numHeads_ + headIdx) * kHeadDim) * kHeadDim;
-        for (int64_t vIdx = 0; vIdx < kHeadDim; ++vIdx) {
+        for (int64_t rowIdx = 0; rowIdx < kStateRows; ++rowIdx) {
             for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                uint64_t offset = stateBase + kIdx * kHeadDim + vIdx;
-                finalStateGm_.SetValue(offset, stateMatrix[vIdx][kIdx]);
+                uint64_t offset = stateBase + kIdx * kHeadDim + static_cast<uint64_t>(vStart + rowIdx);
+                finalStateGm_.SetValue(offset, static_cast<stateType>(stateMatrix[rowIdx][kIdx]));
             }
         }
     }
 
-    __aicore__ inline void ProcessToken(uint64_t batchIdx, uint64_t headIdx,
-                                        int64_t tokenIdx, float stateMatrix[][kHeadDim])
+    __aicore__ inline void ProcessToken(uint64_t batchIdx, uint64_t headIdx, int64_t tokenIdx,
+                                        int64_t vStart, float stateMatrix[][kHeadDim])
     {
         uint64_t tensorBase = (((batchIdx * seqLen_ + tokenIdx) * numHeads_ + headIdx) * kHeadDim);
 
@@ -200,22 +207,22 @@ private:
 
         LocalTensor<float> outLocal = outQueue_.AllocTensor<float>();
 
-        for (int64_t vIdx = 0; vIdx < kHeadDim; ++vIdx) {
-            float vVal = vLocal.GetValue(vIdx);
+        for (int64_t rowIdx = 0; rowIdx < kStateRows; ++rowIdx) {
+            float vVal = vLocal.GetValue(vStart + rowIdx);
             float sa = 0.0f;
             for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                sa += stateMatrix[vIdx][kIdx] * negKkLocal.GetValue(kIdx);
+                sa += stateMatrix[rowIdx][kIdx] * negKkLocal.GetValue(kIdx);
             }
 
             float outVal = 0.0f;
             for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                float newState = stateMatrix[vIdx][kIdx] * expWLocal.GetValue(kIdx) +
+                float newState = stateMatrix[rowIdx][kIdx] * expWLocal.GetValue(kIdx) +
                                  kkALocal.GetValue(kIdx) * sa +
                                  kLocal.GetValue(kIdx) * vVal;
-                stateMatrix[vIdx][kIdx] = newState;
+                stateMatrix[rowIdx][kIdx] = newState;
                 outVal += newState * rLocal.GetValue(kIdx);
             }
-            outLocal.SetValue(vIdx, outVal);
+            outLocal.SetValue(vStart + rowIdx, outVal);
         }
 
         outQueue_.EnQue<float>(outLocal);
@@ -257,6 +264,7 @@ private:
     TQue<QuePosition::VECIN, 1> negKkQueue_;
     TQue<QuePosition::VECIN, 1> kkAQueue_;
     TQue<QuePosition::VECOUT, 1> outQueue_;
+
     uint32_t batch_;
     uint32_t seqLen_;
     uint32_t numHeads_;
