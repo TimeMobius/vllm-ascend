@@ -417,3 +417,12 @@ python -m vllm.entrypoints.openai.api_server \
 
 实测（9.124 quanheng，512 token 输出）：C16 90.8 / C64 119.4 / C128 115.7 tok/s，峰值 121.7；
 纯 decode C64 210.1 tok/s；单请求 21.4 tok/s；8 并发 15 分钟 soak 0 空 0 错。
+
+## UTIL 敏感性（2026-12-05 18:30）
+
+| 配置 | KV 容量 | C32 decode | C64 decode |
+|---|---|---|---|
+| **UTIL=0.75（生产）** | 2.9 M tokens | **176.9** | **209.7** |
+| UTIL=0.85 | 4.2 M tokens | 173.4 | 206.2 |
+
+更高的显存占比只增加 KV 容量、对吞吐略有害，**保留 0.75**。
