@@ -450,3 +450,35 @@ python -m vllm.entrypoints.openai.api_server \
 峰值保持；并发 5/10/12/20 抽检 0 空回复。
 
 这条改动对**真实流量的任意并发**收益最大（quanheng 的档位多为 8 的倍数，只有 C32 受益明显）。
+
+## 310P RWKV7 调优指南（结论汇总，2026-12-05）
+
+### 有效（按收益排序）
+
+| 手段 | 收益 | 说明 |
+|---|---|---|
+| **decode ACL 图** | 单请求 2.3 → 19.8 tok/s（8.6x） | `FULL_AND_PIECEWISE` + MRv2；需 `--no-enable-prefix-caching` |
+| **细化捕获尺寸** | 任意并发 +10~33% | 默认只到 8 的倍数，12 并发会按 16 padding |
+| **async scheduling** | 纯 decode +4~11% | 与 ACL 图兼容（抓图 20–27 s） |
+| **varlen 边界修复** | 正确性（消除 20% 空回复）+ 吞吐 +10% | 均分假设在不等长批上会切错序列 |
+| `--max-num-seqs 64` | 每档略优、覆盖到 C64/C128 | 128 会触发抓图期同步失败，不可行 |
+| `--no-async-scheduling` 去掉 | 见上 | 310P 上可用 |
+
+### 无效或不可行（已实测）
+
+| 手段 | 结果 |
+|---|---|
+| AscendC 自定义算子 | 能编 host/tiling、能注册，但 kernel 在 310P 上编译不出 `kernel_meta/*.o`（FATBIN 失败）；`opc` 在 310P 静默退出 |
+| chunked（matmul 化）扫描 | 精度 3.7e-4~4.8e-4 且比逐 token 循环更慢；310P 的 fp32 `exp/cumsum` 精度本身有限 |
+| 向量单元分块扫描 | 精度无改善、慢 3 倍 |
+| prefill ACL 图 | 该路径依赖 Triton 单扫描（310P 无 Triton）；改用 torch 扫描后抓图 2/8 即失效 |
+| 批量 prefill（跨序列） | 数值逐位一致，但边界修复后整体不如逐序列循环（峰值 118.4 vs 121.7），保持 opt-in |
+| `--max-num-batched-tokens` 4K/16K | 与 8K 无差异（16K 还使长提示 TTFT 变差） |
+| `--gpu-memory-utilization 0.85` | KV 容量 +44%，吞吐略降 |
+| `mamba_cache_mode=none` | 与 `align` 无差异 |
+| Graph + prefix caching 共存 | 状态检查点地址不稳，第二次请求起答案错乱 |
+
+### 推荐配置
+
+见上文「最终推荐配置」小节；补充 `compilation_config.cudagraph_capture_sizes =
+[1,2,3,4,5,6,8,10,12,16,20,24,32,40,48,64]`。
