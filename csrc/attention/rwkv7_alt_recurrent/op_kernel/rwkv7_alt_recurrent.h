@@ -205,6 +205,13 @@ private:
         negKkLocal = negKkQueue_.DeQue<float>();
         kkALocal = kkAQueue_.DeQue<float>();
 
+        // The scalar loop below reads vector-op results (expW, -kk, kk*a) and
+        // DataCopyPad inputs through GetValue, i.e. it crosses the vector and
+        // scalar pipes. Without an explicit barrier those reads can observe
+        // stale unified-buffer contents, which shows up as intermittently zero
+        // or garbage outputs.
+        AscendC::PipeBarrier<PIPE_ALL>();
+
         LocalTensor<float> outLocal = outQueue_.AllocTensor<float>();
 
         for (int64_t rowIdx = 0; rowIdx < kStateRows; ++rowIdx) {
