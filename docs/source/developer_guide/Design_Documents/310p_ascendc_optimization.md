@@ -387,3 +387,33 @@ host 侧边界检测等长后走快速路径（可用 `RWKV7_BATCHED_PREFILL_LOG
 
 **quanheng 混合负载（512 token）**：C16 90.8（原 87.2 提升），C128 115.7（原 121.7 略降），
 整体在噪声范围内。考虑到真实对话以 decode 为主，**生产保留 async scheduling 开启**。
+
+## seqs=128 不可行（2026-12-05 18:15）
+
+`--max-num-seqs 128` 在 310P 上启动即失败：抓图阶段报
+`Synchronizing the device failed ... stream is captured`（EE1016）。
+128 个并发会触发更多抓图尺寸，其中某条路径做设备同步，与 capture 冲突。
+**64 是可行的上限**，也是当前推荐值。
+
+纯 decode 聚合吞吐（seqs=64，async ON，96 token 输出）：
+C16 **143.9** / C32 **176.3** / C64 **210.1 tok/s**。
+
+## 最终推荐配置（2026-12-05）
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=<chip>
+python -m vllm.entrypoints.openai.api_server \
+  --model /hikscale/models/XiaoKe/Xiaoke-5-3B-2611 --trust-remote-code --tokenizer_mode rwkv \
+  --served-model-name xiaoke5-3b --dtype float16 --generation-config vllm \
+  --max-model-len 16384 --max-num-seqs 64 --max-num-batched-tokens 8192 \
+  --gpu-memory-utilization 0.75 --mamba-cache-mode align \
+  --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}' \
+  --no-enable-prefix-caching            # 与 ACL 图不兼容（状态检查点地址不稳）
+# 环境：VLLM_ASCEND_RWKV7_DISABLE_TRITON=1（310P 无 Triton）、VLLM_USE_V2_MODEL_RUNNER=1
+#       VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0（prefill 图在 310P 上重放不正确）
+#       async scheduling 保持默认开启
+# 关闭：--no-async-scheduling、--no-enable-prefix-caching 之外不要再加限制
+```
+
+实测（9.124 quanheng，512 token 输出）：C16 90.8 / C64 119.4 / C128 115.7 tok/s，峰值 121.7；
+纯 decode C64 210.1 tok/s；单请求 21.4 tok/s；8 并发 15 分钟 soak 0 空 0 错。
