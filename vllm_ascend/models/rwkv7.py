@@ -13,6 +13,9 @@ from typing import Final
 import torch
 import torch.nn.functional as F
 import vllm.envs as envs_vllm
+from vllm_ascend.models.rwkv7_batched_prefill import (
+    batched_varlen_scan4 as _batched_varlen_scan,
+)
 from torch import nn
 from transformers.activations import ACT2FN as HF_ACT2FN
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -513,6 +516,17 @@ def _rwkv7_recurrent_scan_varlen(
         return seq_output, seq_final_state.unsqueeze(0)
 
     bounds = _varlen_seq_bounds(query_start_loc, seq_bounds_cpu, int(r.shape[0]))
+    # Equal-length batches (the common concurrent-prefill shape) run one batched
+    # scan: T_max steps instead of sum(T_i), with identical arithmetic per
+    # sequence. Falls back to the per-sequence loop for ragged batches.
+    if bounds is not None and num_sequences > 1:
+        lens = [bounds[i + 1] - bounds[i] for i in range(num_sequences)]
+        if lens and min(lens) == max(lens) and min(lens) > 0:
+            if os.environ.get("RWKV7_BATCHED_PREFILL_LOG") == "1":
+                print("[BATCHED] n=%d t=%d" % (len(lens), lens[0]), flush=True)
+            return _batched_varlen_scan(
+                r, w, k, v, kk, a, bounds, initial_state=initial_state
+            )
     for seq_idx in range(num_sequences):
         if bounds is None:
             start = int(query_start_loc[seq_idx].item())
@@ -556,7 +570,7 @@ def _rwkv7_prefill_recurrent(
     Triton scan; the pure-torch scan stays as the non-NPU fallback so CPU
     paths keep their reference implementation.
     """
-    if r.device.type != "npu" or r.numel() == 0:
+    if r.device.type != "npu" or r.numel() == 0 or envs.VLLM_ASCEND_RWKV7_DISABLE_TRITON:
         output, final_state = _rwkv7_recurrent_scan_varlen(
             r, w, k, v, kk, a, query_start_loc, initial_state
         )

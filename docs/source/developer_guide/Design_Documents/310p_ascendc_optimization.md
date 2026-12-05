@@ -226,3 +226,28 @@ chunk_gated_delta_rule_fwd_h_vllm）。所以无论怎么改 CMake 缓存，`rwk
   继续推进需要按 310P AscendC 规范改 kernel 或用华为工具链定位，属独立工程。
 - 为避免阻塞构建，已把 `rwkv7_alt_recurrent` 从 `build_aclnn.sh` 的 310P 清单与 def 的
   `AddConfig("ascend310p")` 回退；**torch 注册保留**（不调用就不影响运行），构建恢复绿色（BUILD9_EXIT=0）。
+
+## 批量 prefill 扫描（跨序列并行，2026-12-05 09:35）
+
+问题：prefill 逐序列循环，Python 迭代数 = ΣTᵢ；并发 prefill 因此串行化，TTFT 随并发线性变差。
+
+做法：等长批（并发请求的常见形状）时把各序列左对齐成 `[T_max, N, H, D]`，一次步进处理所有序列
+（无 mask，断言等长），迭代数从 ΣTᵢ 降到 T_max。**数学与逐 token 完全一致，实测 out/state 逐位相同
+（rel=0.00e+00）**。单层基准：16×64 token → 14.54 s（循环）vs **2.09 s（批量，7x）**。
+实现：`vllm_ascend/models/rwkv7_batched_prefill.py`，在 `_rwkv7_recurrent_scan_varlen` 里按
+host 侧边界检测等长后走快速路径（可用 `RWKV7_BATCHED_PREFILL_LOG=1` 观察命中）。
+
+9.124 quanheng 对比（MAX_TOKENS=512，同一 harness）：
+
+| 并发 | seqs64（无批量） | **批量 prefill** |
+|---|---|---|
+| C1 | 18.1 / 2.2 s | 18.1 / 1.8 s |
+| C4 | 45.6 / 2.7 s | 41.6 / 2.3 s |
+| C8 | 62.8 / 9.9 s | **76.1 / 10.4 s（+21% tps）** |
+| C16 | 80.0 / 21.1 s | 82.8 / 16.6 s |
+| C32 | 97.2 / 56.3 s | **100.5 / 45.6 s** |
+| C64 | **110.1** / 112.5 s | 98.5 / **46.1 s（TTFT −59%）** |
+| C128 | 105.9 / 118.6 s | 100.3 / 196.6 s |
+
+结论：批量 prefill 明显改善中高并发 TTFT（C64 112→46 s），C8 吞吐 +21%；但峰值吞吐略降
+（C64 110→98.5）。生产暂保留 seqs64 配置，批量路径作为可选优化保留并持续调优。
