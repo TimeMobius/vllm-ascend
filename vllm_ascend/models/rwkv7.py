@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 import vllm.envs as envs_vllm
 from vllm_ascend.models.rwkv7_batched_prefill import (
-    batched_varlen_scan4 as _batched_varlen_scan,
+    batched_varlen_scan as _batched_varlen_scan,
 )
 from torch import nn
 from transformers.activations import ACT2FN as HF_ACT2FN
