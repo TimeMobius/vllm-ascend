@@ -365,3 +365,8 @@ host 侧边界检测等长后走快速路径（可用 `RWKV7_BATCHED_PREFILL_LOG
 
 结论：修复后逐序列循环整体更优（峰值 121.7 vs 118.4），**批量 prefill 保持 opt-in（默认关闭）**，
 代码与 `VLLM_ASCEND_RWKV7_BATCHED_PREFILL_MAX_SPREAD` 开关保留，供后续等长批场景实验。
+
+## 修复后的稳定性 soak（2026-12-05 17:10）
+
+生产服务（decode 图 + eager prefill，16K/64/8192/0.75）在 8 并发混合负载下连续压 15 分钟：
+**440 个请求，空回复 0、错误 0**。此前同一负载约 20% 空回复。
