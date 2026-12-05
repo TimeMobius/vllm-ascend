@@ -526,3 +526,36 @@ python -m vllm.entrypoints.openai.api_server \
 
 生产最终配置（16K / **seqs96** / batch8192 / UTIL0.75 / FULL_AND_PIECEWISE + 18 个捕获尺寸 / async ON）：
 12 并发混合负载连续 10 分钟 —— **372 个请求，空回复 0，错误 0**。
+
+# 310P AscendC 算子实现（4 天计划，Day 1 进展 2026-12-06）
+
+工作区：`/mnt/data/Codes/vllm-ascend-k310`（分支 `feat/310p-ascendc-kernel`），避免阻塞主仓库构建。
+
+## Day 1 完成
+
+1. **找到真正的编译错误**（此前一直被 `ld.lld: cannot open ..._0.o` 掩盖）：
+   ```
+   error: stack frame size (18144) exceeds limit (16000)
+   ```
+   310P 标量栈上限 16000 字节，而 `float stateMatrix[64][64]` 单是它就要 16384 字节。
+2. **修复**：把 value 维拆成两个 32 行块（每块 8 KiB），状态始终留在栈上；
+   数学按行独立，语义不变。
+3. 结果：`build_aclnn.sh` **退出码 0**，`kernel_meta/RWKV7AltRecurrent_*.o` 与 `.json` 成功产出，
+   算子可被 aclnn 调用（不再报 Config_Error）。
+4. 数值：**首次调用与 torch reference 完全一致**（`out_rel = 0.00e+00`），但重复调用会退化成
+   全零 / NaN / 1e9 级噪声，属非确定性。
+
+## 已确认的事实（缩小了范围）
+
+- tiling 每次调用都正确（用调试写回 `out` 验证：[batch,seqLen,heads,headDim,hasInit] 全对）；
+- 与状态存放位置无关（UB、workspace GM、栈三种都试过，症状相同）；
+- sampler / 图 / 批量无关（此处不涉及）；
+- 在标量循环前加 `PipeBarrier<PIPE_ALL>` 未能解决。
+
+## Day 2 计划（按顺序）
+
+1. 去掉全部调试写入（已做），改为**末尾用 `DataCopyPad` 写 finalState**，替换现在的标量 GM `SetValue`；
+2. 显式向量→标量同步：`SetFlag/WaitFlag<HardEvent::V_S>` + `SetFlag/WaitFlag<HardEvent::MTE2_S>`；
+3. 若仍非确定：把标量循环改成纯向量实现（`Mul/ReduceSum/Add` + UB 张量），
+   彻底消除 V↔S 混用（这也是性能必需的）；
+4. 数值验证矩阵：B/T/H 组合 × 有无初始状态，目标 `out_rel < 1e-5` 且重复调用逐位一致。
