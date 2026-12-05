@@ -104,6 +104,12 @@ _RWKV7_CONFIG = envs.resolve_rwkv7_config()
 
 logger = init_logger(__name__)
 
+# Batched prefill pays off while the longest scheduled sequence stays within this
+# factor of the shortest; wider spreads fall back to the per-sequence loop.
+_BATCHED_PREFILL_MAX_SPREAD = float(
+    os.environ.get("VLLM_ASCEND_RWKV7_BATCHED_PREFILL_MAX_SPREAD", "1.0")
+)
+
 
 def _log_decode_policy_once(attention: nn.Module) -> None:
     """Print the resolved RWKV7 decode policy once per process.
@@ -521,7 +527,7 @@ def _rwkv7_recurrent_scan_varlen(
     # sequence. Falls back to the per-sequence loop for ragged batches.
     if bounds is not None and num_sequences > 1:
         lens = [bounds[i + 1] - bounds[i] for i in range(num_sequences)]
-        if lens and min(lens) == max(lens) and min(lens) > 0:
+        if lens and min(lens) > 0 and max(lens) <= min(lens) * _BATCHED_PREFILL_MAX_SPREAD:
             if os.environ.get("RWKV7_BATCHED_PREFILL_LOG") == "1":
                 print("[BATCHED] n=%d t=%d" % (len(lens), lens[0]), flush=True)
             return _batched_varlen_scan(

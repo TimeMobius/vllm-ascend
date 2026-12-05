@@ -281,3 +281,13 @@ host 侧边界检测等长后走快速路径（可用 `RWKV7_BATCHED_PREFILL_LOG
 
 结论：`max-num-batched-tokens` 在 4K/8K 之间对短提示的 C8/C16 几乎无影响，
 不再作为调优变量。单请求 decode 实测 20.1 tok/s（43 token 响应，TTFT 1.29 s）。
+
+### 不等长批的尝试（负结果，2026-12-05 11:40）
+
+把批量扫描推广到「长度相近但不等长」（max/min ≤ 1.5，尾部步用掩码门控）后：
+- **数值仍然逐位一致**（out/state rel=0.00e+00）；
+- 但**比逐序列循环慢 2.5 倍**（6 序列、96 步：37.8 s vs 15.1 s）——尾部门控每步要
+  做两次全尺寸乘加临时张量，抵消了迭代数减少的收益。
+
+因此默认容差取 **1.0（严格等长）**，保留 `VLLM_ASCEND_RWKV7_BATCHED_PREFILL_MAX_SPREAD`
+供实验；只有等长批（vLLM chunked prefill 调度后常见）才走批量路径。
