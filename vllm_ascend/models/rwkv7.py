@@ -480,6 +480,18 @@ def _varlen_seq_bounds(
             return [int(v) for v in cpu.tolist()]
     except Exception:
         pass
+    # Outside capture the real boundaries are one sync away; prefer them over the
+    # uniform reconstruction, which is only valid for equal-length batches and
+    # silently mis-slices a ragged batch (corrupting the recurrent state).
+    try:
+        capturing = bool(torch.npu.is_current_stream_capturing())
+    except Exception:
+        capturing = False
+    if not capturing:
+        bounds = [int(v) for v in query_start_loc.cpu().tolist()]
+        if len(bounds) - 1 == n_seq:
+            return bounds
+
     if n_seq > 0 and total_tokens % n_seq == 0:
         key = (n_seq, total_tokens)
         cached = _VARLEN_BOUNDS_CACHE.get(key)
@@ -525,6 +537,26 @@ def _rwkv7_recurrent_scan_varlen(
         return seq_output, seq_final_state.unsqueeze(0)
 
     bounds = _varlen_seq_bounds(query_start_loc, seq_bounds_cpu, int(r.shape[0]))
+
+    def _run_per_sequence_loop() -> tuple[torch.Tensor, torch.Tensor]:
+        loop_outputs: list[torch.Tensor] = []
+        loop_states: list[torch.Tensor] = []
+        for seq_idx in range(num_sequences):
+            if bounds is None:
+                start = int(query_start_loc[seq_idx].item())
+                end = int(query_start_loc[seq_idx + 1].item())
+            else:
+                start = bounds[seq_idx]
+                end = bounds[seq_idx + 1]
+            seq_initial_state = None if initial_state is None else initial_state[seq_idx]
+            seq_output, seq_final_state = _rwkv7_recurrent_scan(
+                r[start:end], w[start:end], k[start:end],
+                v[start:end], kk[start:end], a[start:end], seq_initial_state,
+            )
+            loop_outputs.append(seq_output)
+            loop_states.append(seq_final_state)
+        return torch.cat(loop_outputs, dim=0), torch.stack(loop_states, dim=0)
+
     # Equal-length batches (the common concurrent-prefill shape) run one batched
     # scan: T_max steps instead of sum(T_i), with identical arithmetic per
     # sequence. Falls back to the per-sequence loop for ragged batches.
@@ -533,30 +565,25 @@ def _rwkv7_recurrent_scan_varlen(
         if lens and min(lens) > 0 and max(lens) <= min(lens) * _BATCHED_PREFILL_MAX_SPREAD:
             if os.environ.get("RWKV7_BATCHED_PREFILL_LOG") == "1":
                 print("[BATCHED] n=%d t=%d" % (len(lens), lens[0]), flush=True)
+            if os.environ.get("VLLM_ASCEND_RWKV7_BATCHED_PREFILL_CHECK") == "1":
+                chk_out, chk_state = _batched_varlen_scan(
+                    r, w, k, v, kk, a, bounds, initial_state=initial_state
+                )
+                ref_out, ref_state = _run_per_sequence_loop()
+                print(
+                    "[BATCH-CHECK] n=%d t=%d out_diff=%.3e state_diff=%.3e"
+                    % (
+                        len(lens),
+                        lens[0],
+                        (chk_out.float() - ref_out.float()).abs().max().item(),
+                        (chk_state - ref_state).abs().max().item(),
+                    ),
+                    flush=True,
+                )
             return _batched_varlen_scan(
                 r, w, k, v, kk, a, bounds, initial_state=initial_state
             )
-    for seq_idx in range(num_sequences):
-        if bounds is None:
-            start = int(query_start_loc[seq_idx].item())
-            end = int(query_start_loc[seq_idx + 1].item())
-        else:
-            start = bounds[seq_idx]
-            end = bounds[seq_idx + 1]
-        seq_initial_state = None if initial_state is None else initial_state[seq_idx]
-        seq_output, seq_final_state = _rwkv7_recurrent_scan(
-            r[start:end],
-            w[start:end],
-            k[start:end],
-            v[start:end],
-            kk[start:end],
-            a[start:end],
-            seq_initial_state,
-        )
-        outputs.append(seq_output)
-        final_states.append(seq_final_state)
-
-    return torch.cat(outputs, dim=0), torch.stack(final_states, dim=0)
+    return _run_per_sequence_loop()
 
 
 def _rwkv7_prefill_recurrent(

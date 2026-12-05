@@ -319,3 +319,18 @@ host 侧边界检测等长后走快速路径（可用 `RWKV7_BATCHED_PREFILL_LOG
   提示调度路径在两种形态间切换（如单批 prefill vs 分批 prefill + 混合 decode）。
 下一步：在 runner 侧按 step 记录 `num_prefill_tokens / num_decode_tokens / n_seqs`，
 与失败批次对齐，确认是否只有「混合批」会坏。
+
+## 空回复 bug 已定位并修复（2026-12-05 15:45）
+
+**根因**：`_varlen_seq_bounds` 在拿不到 `query_start_loc_cpu` 时会退化成「按总 token 数均分」的
+均匀边界（`total_tokens // n_seq`）。这对等长批成立，但**不等长批会切错序列边界**，
+导致部分序列的 recurrent 状态被算错——表现为该请求的第一个 decode token 就是 EOS（空回复）。
+这解释了为何只有「批内出现多条等长序列」时高概率触发、而长度各异时几乎不触发。
+
+**修复**：非捕获期直接从 `query_start_loc.cpu()` 读真实边界（一次同步，prefill 阶段可忽略）；
+只有 ACL 图捕获期的 dummy 批才使用均匀重建。
+
+**验证**：
+- 复现用例（8 并发、批内多条 53-token 序列）：修复前稳定 5/8 空，修复后 **6/6 批全干净**；
+- 生产（含 ACL 图，抓图 19 s 正常）：同样用例 **5/5 批全干净**；
+- 长度各异的对照批：修复前后都干净。
