@@ -309,4 +309,7 @@ host 侧边界检测等长后走快速路径（可用 `RWKV7_BATCHED_PREFILL_LOG
 
 结论：这是**引擎侧并发/状态槽竞争**的既有问题，与本轮的批量 prefill 改动无关
 （批量路径已默认关闭，问题依旧）。首轮冷批最易触发，建议生产启动后先发一批预热请求。
-后续计划：在 `mamba_cache_mode=align` 的槽位分配与首轮状态初始化处排查。
+进一步排除（全部仍能复现）：eager（`GRAPH=NONE`）、`--no-enable-chunked-prefill`、
+`mamba_cache_mode=none`、关闭批量 prefill。因此与 ACL 图、chunked prefill、状态缓存模式、
+批量扫描都无关，属引擎/采样侧的间歇性问题（同一批请求三种运行中随机出现 0/8 或 5/8 空）。
+后续计划：从 310P sampler 的 `expanded_idx_mapping`/`idx_mapping_np` 与 logits 行映射入手排查。
