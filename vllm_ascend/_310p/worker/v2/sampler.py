@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import os
 import numpy as np
 import torch
 from vllm.sampling_params import SamplingParams
@@ -253,6 +254,13 @@ class Ascend310PSampler:
         expanded_idx_mapping = input_batch.expanded_idx_mapping
         idx_mapping_np = input_batch.idx_mapping_np
         num_reqs = input_batch.num_reqs
+
+        if os.environ.get("VLLM_ASCEND_310P_SAMPLER_DEBUG") == "1":
+            print(
+                "[SAMPLER] logits_rows=%d num_reqs=%d idx_map_len=%d expanded_len=%d"
+                % (logits.shape[0], num_reqs, len(idx_mapping_np), expanded_idx_mapping.numel()),
+                flush=True,
+            )
 
         # Fast path: all greedy and no top-k/top-p → argmax (previous behavior).
         if not self._any_random(idx_mapping_np) and not self._batch_needs_logits_processing(idx_mapping_np):

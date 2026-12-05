@@ -312,4 +312,10 @@ host 侧边界检测等长后走快速路径（可用 `RWKV7_BATCHED_PREFILL_LOG
 进一步排除（全部仍能复现）：eager（`GRAPH=NONE`）、`--no-enable-chunked-prefill`、
 `mamba_cache_mode=none`、关闭批量 prefill。因此与 ACL 图、chunked prefill、状态缓存模式、
 批量扫描都无关，属引擎/采样侧的间歇性问题（同一批请求三种运行中随机出现 0/8 或 5/8 空）。
-后续计划：从 310P sampler 的 `expanded_idx_mapping`/`idx_mapping_np` 与 logits 行映射入手排查。
+后续排查记录：
+- sampler 侧插桩显示 `logits_rows == num_reqs == idx_map_len` 恒成立，**行映射不是原因**；
+- `--max-num-seqs 8`（与并发数相同）仍复现，排除状态槽回绕；
+- 错开 1.2 s 到达与同时到达两种方式都出现过干净批次，失败在「好/坏」之间交替，
+  提示调度路径在两种形态间切换（如单批 prefill vs 分批 prefill + 混合 decode）。
+下一步：在 runner 侧按 step 记录 `num_prefill_tokens / num_decode_tokens / n_seqs`，
+与失败批次对齐，确认是否只有「混合批」会坏。
