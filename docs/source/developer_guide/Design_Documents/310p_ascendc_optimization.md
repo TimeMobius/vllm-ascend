@@ -521,3 +521,8 @@ python -m vllm.entrypoints.openai.api_server \
 
 结论：两者在 quanheng 上基本等价（差异在运行间波动内），但 seqs=96 提供更高的并发上限
 （单批可容纳 96 请求，decode 峰值 219 tok/s），**生产采用 seqs=96**。
+
+## 最终配置的并发 soak（2026-12-05 21:45）
+
+生产最终配置（16K / **seqs96** / batch8192 / UTIL0.75 / FULL_AND_PIECEWISE + 18 个捕获尺寸 / async ON）：
+12 并发混合负载连续 10 分钟 —— **372 个请求，空回复 0，错误 0**。
