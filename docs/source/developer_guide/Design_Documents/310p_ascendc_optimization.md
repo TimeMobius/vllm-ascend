@@ -603,3 +603,32 @@ prefill 的 varlen 扫描在**单序列快路径之前**优先调用该算子；
 2. 增加「仅 prefill 用 ascendc」模式，decode 保留 torch 路径；
 3. 把内层循环向量化（`Mul/ReduceSum`），目标 decode 也超过 torch；
 4. 达标后用 quanheng 复测并给出正式对比。
+
+### Day 3 诊断：瓶颈不是拷贝，是标量吞吐
+
+给 prefill 的算子调用加了计时（`VLLM_ASCEND_RWKV7_ASCENDC_DEBUG=1`）：
+
+| 项 | 实测 |
+|---|---|
+| 模型输入连续性 | **contiguous=True**（没有额外拷贝） |
+| 每层算子耗时（T=2048, H=40） | **约 1120 ms** |
+| 模型自带 torch 扫描折算 | 约 930 ms/层（TTFT 29.8 s ÷ 32 层） |
+| 隔离基准（对 fla reference 实现） | kernel 262 ms vs 351 ms → 1.30x |
+
+结论：隔离基准里的「1.30x」是对着**较慢的 fla reference** 得到的；模型实际用的 torch 扫描更快，
+所以标量 kernel 在真实模型里反而慢约 **20%**。
+标量循环每 token 每 head 约 8192 次 MAC（64 行 × 2 × 64），T=2048×H=40 时约 6.7 亿次运算，
+与 1.1 s 的实测吻合 —— **必须向量化才能赢**。
+
+### 向量化设计（Day 3–4）
+
+状态放 UB（64×64 fp32 = 16 KiB），全部用向量算子；exp 仍用标量多项式（避免 310P 上向量 Exp 的问题），
+算好后写入 UB 供向量使用：
+
+1. 每 token 把 r/w/k/kk/a/v 拷入 UB（MTE2），标量算出 expW 并写入 UB（S）；
+2. `sa = rowsum(state * negKkBroadcast)`（`Mul` + `WholeReduceSum`，一次得 64 个 sa）；
+3. 状态更新：`state = state*expWMat + kkAMat⊗sa + kMat⊗vMat`（外积用 64 行向量广播）；
+4. `out = rowsum(state * rMat)`；
+5. 用 MTE3 把状态与 out 拷回 GM（不再逐元素标量写 GM）。
+
+每 token 约 300 个向量指令（每次 64 个浮点），预期比标量快 4–8 倍。
