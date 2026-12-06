@@ -559,3 +559,47 @@ python -m vllm.entrypoints.openai.api_server \
 3. 若仍非确定：把标量循环改成纯向量实现（`Mul/ReduceSum/Add` + UB 张量），
    彻底消除 V↔S 混用（这也是性能必需的）；
 4. 数值验证矩阵：B/T/H 组合 × 有无初始状态，目标 `out_rel < 1e-5` 且重复调用逐位一致。
+
+## Day 2：310P AscendC 算子数值正确并接入 vllm（2026-12-06）
+
+### 关键修复：非确定性来自向量 Exp
+
+此前 kernel 首个调用正确、后续退化。用「把中间值写回 out」的旁路定位到：
+**向量 `Exp` 在 310P 上得到的是 1.0**（UB 数据未就绪），随后所有结果都错。
+最终实现改为**纯标量**：value 维分两半（状态 8 KiB，不进 UB）、
+`exp` 用「缩小 256 倍 + 5 阶泰勒 + 8 次平方」的标量多项式（相对误差 ~1e-7）。
+
+### 数值验证（对 torch reference）
+
+| 形状 (B,T,H) | out_rel | state_rel |
+|---|---|---|
+| (1,1,1) | 2.8e-6 | 3.0e-6 |
+| (1,2,1) | 2.4e-6 | 2.8e-6 |
+| (1,8,2) | 5.7e-6 | 8.4e-6 |
+| (2,4,2) | 5.9e-6 | 6.5e-6 |
+
+重复调用**逐位一致**；模型端答案与 reference 后端**完全相同**。
+
+### 接入方式
+
+`VLLM_ASCEND_RWKV7_RECURRENT_BACKEND=ascendc`（enum 里已有 `uses_ascendc`），
+prefill 的 varlen 扫描在**单序列快路径之前**优先调用该算子；decode 走既有 ascendc 分支。
+注意 `VLLM_ASCEND_RWKV7_OPERATOR_OVERRIDES["recurrent"]` 优先级更高，会覆盖该设置。
+
+### 性能现状（同配置 A/B）
+
+| 指标 | ascendc | reference |
+|---|---|---|
+| TTFT 1700 字符 | 33.2 s | 29.8 s（**0.90x**）|
+| TTFT 3400 字符 | 65.8 s | 58.5 s（**0.89x**）|
+| 单请求 decode | 10.4 tok/s | 21.5 tok/s（**0.48x**）|
+
+隔离基准里 kernel 对 prefill 是 1.30x 快的（T=512：262 ms vs 351 ms），端到端反而慢，
+说明模型侧每层 6 个张量的 `.contiguous()` 拷贝和 decode 侧固定启动开销吃掉了收益。
+
+### Day 3 计划
+
+1. 消除模型侧拷贝（确认模型张量是否非连续，必要时在产出处保证连续）；
+2. 增加「仅 prefill 用 ascendc」模式，decode 保留 torch 路径；
+3. 把内层循环向量化（`Mul/ReduceSum`），目标 decode 也超过 torch；
+4. 达标后用 quanheng 复测并给出正式对比。
