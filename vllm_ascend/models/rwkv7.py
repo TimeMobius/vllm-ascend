@@ -3,6 +3,7 @@
 """Inference-only RWKV7 model."""
 
 import os
+import time
 import re
 from collections.abc import Iterable
 from dataclasses import replace
@@ -547,8 +548,14 @@ def _rwkv7_recurrent_scan_varlen(
                 if end <= start:
                     continue
                 seq_init = None if initial_state is None else initial_state[seq_idx : seq_idx + 1]
-                if os.environ.get("VLLM_ASCEND_RWKV7_ASCENDC_DEBUG") == "1":
-                    print("[ASCENDC] T=%d H=%d dtype=%s" % (end - start, r.shape[1], r.dtype), flush=True)
+                _asc_debug = os.environ.get("VLLM_ASCEND_RWKV7_ASCENDC_DEBUG") == "1"
+                if _asc_debug:
+                    print(
+                        "[ASCENDC] T=%d H=%d dtype=%s contig=%s"
+                        % (end - start, r.shape[1], r.dtype, r[start:end].is_contiguous()),
+                        flush=True,
+                    )
+                    _asc_t0 = time.perf_counter()
                 seq_out, seq_final = torch.ops._C_ascend.npu_rwkv7_alt_recurrent(
                     r[start:end].unsqueeze(0).contiguous(),
                     w[start:end].unsqueeze(0).contiguous(),
@@ -558,6 +565,9 @@ def _rwkv7_recurrent_scan_varlen(
                     a[start:end].unsqueeze(0).contiguous(),
                     seq_init,
                 )
+                if _asc_debug:
+                    torch.npu.synchronize()
+                    print("[ASCENDC-T] %.2f ms" % ((time.perf_counter() - _asc_t0) * 1e3), flush=True)
                 ascn_out.append(seq_out[0])
                 ascn_state.append(seq_final[0])
             if ascn_out:
@@ -1521,6 +1531,7 @@ class RWKV7Attention(nn.Module):
         elif (
             _RWKV7_CONFIG.recurrent_backend.uses_ascendc
             and _RWKV7_CONFIG.recurrent_enabled()
+            and os.getenv("VLLM_ASCEND_RWKV7_ASCENDC_PREFILL_ONLY", "1") != "1"
             and _can_use_alt_recurrent_decode(
                 recurrent_state, w, kk, a, k, v,
             )
