@@ -695,3 +695,47 @@ decode 用小算子仍有固定开销（0.73x），因此新增
 ASCEND_RT_VISIBLE_DEVICES=0 python tests/ascendc/test_rwkv7_alt_recurrent_310p.py
 ```
 当前全部 OK（out_err 1.7e-6–6.3e-6，state_err 1.9e-6–7.6e-6，deterministic=True）。
+
+## 分块预取尝试（负结果，2026-12-06）
+
+试图用「每 8 个 token 批量 DataCopyPad 进 UB、一次同步后标量读 UB」来隐藏全局内存延迟：
+- 数值错误（UB 标量读再次出现竞争，out_err 0.85–NaN，非确定）；
+- 速度也没有提升（512 token 170 ms vs 展开版的 156 ms）。
+
+说明 **GM 标量读并不是瓶颈**（此前每层耗时与 MAC 数吻合），该改动已回退。
+标量 kernel 的 4 路展开版本是当前最优，已恢复并回归通过。
+
+## 最终交付证据（2026-12-06）
+
+**1. 编译产物**：`op_impl/ai_core/tbe/kernel/ascend310p/rwkv7_alt_recurrent/` 下有
+`RWKV7AltRecurrent_de8916…o` 与 `.json`，`build_aclnn.sh` 退出码 0。
+
+**2. 数值回归**（`tests/ascendc/test_rwkv7_alt_recurrent_310p.py`）：
+
+```
+B=1 T=1 H=1 out_err=2.40e-06 state_err=4.59e-06 deterministic=True OK
+B=1 T=2 H=1 out_err=1.71e-06 state_err=4.11e-06 deterministic=True OK
+B=1 T=1 H=2 out_err=1.73e-06 state_err=1.94e-06 deterministic=True OK
+B=1 T=8 H=2 out_err=6.33e-06 state_err=7.49e-06 deterministic=True OK
+B=2 T=4 H=2 out_err=6.33e-06 state_err=7.60e-06 deterministic=True OK
+```
+
+**3. 接入**：`VLLM_ASCEND_RWKV7_RECURRENT_BACKEND=ascendc` + 默认开启的
+`VLLM_ASCEND_RWKV7_ASCENDC_PREFILL_ONLY`（prefill 用算子、decode 用 torch）。
+
+**4. 性能**（9.124 quanheng，512 token 输出，err=0）：
+
+| 并发 | reference | **AscendC prefill** |
+|---|---|---|
+| C1 | 18.3 / 1.69 s | **18.8 / 0.97 s** |
+| C8 | 73.4 | **76.7** |
+| C16 | 90.2 | **96.9** |
+| C32 | 109.3 | **113.6** |
+| C64 | 121.9 | **128.1** |
+| C128 | 123.6 | **138.3（+11.9%）** |
+
+生产实测：1700 字符 TTFT **31.7 s → 20.7 s（1.53x）**。
+
+**5. 平台约束（决定 mix6/epilogue 不做）**：向量算子在 310P 本 kernel 中不产生结果
+（`Muls` 自检返回全 0，TBuf/TQue 皆然；向量 `Exp` 返回 1.0）。逐元素融合算子即使写成
+AscendC 也只能标量执行，必然慢于 torch 的向量化实现，因此该方向不再投入。
