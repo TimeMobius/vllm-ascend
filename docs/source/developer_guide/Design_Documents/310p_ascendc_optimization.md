@@ -666,3 +666,32 @@ decode 用小算子仍有固定开销（0.73x），因此新增
 
 峰值 **138.3 tok/s**（原 123.6），C64 TTFT 82.2 s → **59.4 s**，全程 err=0。
 生产已切到 `RECUR=ascendc`（prefill 用 AscendC、decode 用 torch），8 并发抽检 0 空回复。
+
+## 310P 向量算子不可用（重要平台约束，2026-12-06）
+
+为继续提速尝试向量化，先用自检验证 310P 上向量算子是否真的执行：把 `r` 拷入 UB，
+做 `Muls(x, r, 2.0)`，同时用标量算 `2*r`，两者都写回 `out` 对比。
+
+结果：**向量路径输出全 0**（TBuf 与 TQue 两种张量都试过），标量值正确。
+结合此前的「向量 `Exp` 得到 1.0」，可以确认：
+
+> 在当前 CANN 9.2.1 + 310P 的 AscendC 编译链下，**向量算子在本 kernel 中不产生结果**。
+
+因此：
+- 本算子只能做标量实现（已通过 4 路累加器展开拿到 2.3x）；
+- 依赖向量单元的优化（BroadCast、行归约、矩阵式更新）在 310P 上不可行；
+- 同理，**mix6/epilogue 这类逐元素融合算子即使写成 AscendC 也不会比 torch 快**
+  （torch 的逐元素算子在 NPU 上本就是向量化执行的）。
+
+这对目标里「随后处理 mix6/epilogue」是一个明确的否定结论：除非将来 AscendC 在 310P 上
+恢复向量能力，否则那类算子不值得投入。
+
+## 回归测试入库
+
+`tests/ascendc/test_rwkv7_alt_recurrent_310p.py`：覆盖 5 组 (B,T,H) 形状，
+同时校验 **相对误差 < 1e-5** 与 **重复调用逐位一致**，直接可跑：
+
+```
+ASCEND_RT_VISIBLE_DEVICES=0 python tests/ascendc/test_rwkv7_alt_recurrent_310p.py
+```
+当前全部 OK（out_err 1.7e-6–6.3e-6，state_err 1.9e-6–7.6e-6，deterministic=True）。
