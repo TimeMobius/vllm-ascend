@@ -518,6 +518,51 @@ def _rwkv7_recurrent_scan_varlen(
     final_states: list[torch.Tensor] = []
     num_sequences = query_start_loc.numel() - 1
 
+    # AscendC backend (must precede the single-sequence fast path, otherwise a
+    # lone long prompt never reaches the custom operator). One launch per
+    # sequence; the kernel maps batch*head blocks onto the AI cores.
+    if os.environ.get("VLLM_ASCEND_RWKV7_ASCENDC_DEBUG") == "1":
+        print(
+            "[ASCAN] enter n_seq=%d backend=%s enabled=%s has_op=%s"
+            % (
+                num_sequences,
+                _RWKV7_CONFIG.recurrent_backend,
+                _RWKV7_CONFIG.recurrent_enabled(),
+                hasattr(torch.ops._C_ascend, "npu_rwkv7_alt_recurrent"),
+            ),
+            flush=True,
+        )
+    if (
+        _RWKV7_CONFIG.recurrent_backend.uses_ascendc
+        and _RWKV7_CONFIG.recurrent_enabled()
+        and hasattr(torch.ops._C_ascend, "npu_rwkv7_alt_recurrent")
+    ):
+        ascn_bounds = _varlen_seq_bounds(query_start_loc, seq_bounds_cpu, int(r.shape[0]))
+        if ascn_bounds is not None:
+            ascn_out: list[torch.Tensor] = []
+            ascn_state: list[torch.Tensor] = []
+            for seq_idx in range(num_sequences):
+                start = ascn_bounds[seq_idx]
+                end = ascn_bounds[seq_idx + 1]
+                if end <= start:
+                    continue
+                seq_init = None if initial_state is None else initial_state[seq_idx : seq_idx + 1]
+                if os.environ.get("VLLM_ASCEND_RWKV7_ASCENDC_DEBUG") == "1":
+                    print("[ASCENDC] T=%d H=%d dtype=%s" % (end - start, r.shape[1], r.dtype), flush=True)
+                seq_out, seq_final = torch.ops._C_ascend.npu_rwkv7_alt_recurrent(
+                    r[start:end].unsqueeze(0).contiguous(),
+                    w[start:end].unsqueeze(0).contiguous(),
+                    k[start:end].unsqueeze(0).contiguous(),
+                    v[start:end].unsqueeze(0).contiguous(),
+                    kk[start:end].unsqueeze(0).contiguous(),
+                    a[start:end].unsqueeze(0).contiguous(),
+                    seq_init,
+                )
+                ascn_out.append(seq_out[0])
+                ascn_state.append(seq_final[0])
+            if ascn_out:
+                return torch.cat(ascn_out, dim=0), torch.stack(ascn_state, dim=0)
+
     if num_sequences == 1:
         # Single-sequence fast path: a lone request spans the whole batch, so
         # ``query_start_loc`` is ``[0, T]`` and the per-sequence loop below

@@ -137,18 +137,33 @@ private:
             for (int64_t rowIdx = 0; rowIdx < kStateRows; ++rowIdx) {
                 const float vVal =
                     static_cast<float>(vGm_.GetValue(base + static_cast<uint64_t>(vStart + rowIdx)));
-                float sa = 0.0f;
-                for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                    sa += stateMatrix[rowIdx][kIdx] * negKk[kIdx];
+                // Four independent accumulators: a single running sum is a 64-long
+                // dependency chain and leaves the scalar pipeline idle, which is
+                // what made the naive loop take ~1.1 s per layer.
+                float sa0 = 0.0f, sa1 = 0.0f, sa2 = 0.0f, sa3 = 0.0f;
+                for (int64_t kIdx = 0; kIdx < kHeadDim; kIdx += 4) {
+                    sa0 += stateMatrix[rowIdx][kIdx] * negKk[kIdx];
+                    sa1 += stateMatrix[rowIdx][kIdx + 1] * negKk[kIdx + 1];
+                    sa2 += stateMatrix[rowIdx][kIdx + 2] * negKk[kIdx + 2];
+                    sa3 += stateMatrix[rowIdx][kIdx + 3] * negKk[kIdx + 3];
                 }
-                float outVal = 0.0f;
-                for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                    const float newState =
-                        stateMatrix[rowIdx][kIdx] * expW[kIdx] + kkA[kIdx] * sa + kVec[kIdx] * vVal;
-                    stateMatrix[rowIdx][kIdx] = newState;
-                    outVal += newState * rVec[kIdx];
+                const float sa = (sa0 + sa1) + (sa2 + sa3);
+                float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+                for (int64_t kIdx = 0; kIdx < kHeadDim; kIdx += 4) {
+                    const float s0 = stateMatrix[rowIdx][kIdx] * expW[kIdx] + kkA[kIdx] * sa + kVec[kIdx] * vVal;
+                    const float s1 = stateMatrix[rowIdx][kIdx + 1] * expW[kIdx + 1] + kkA[kIdx + 1] * sa + kVec[kIdx + 1] * vVal;
+                    const float s2 = stateMatrix[rowIdx][kIdx + 2] * expW[kIdx + 2] + kkA[kIdx + 2] * sa + kVec[kIdx + 2] * vVal;
+                    const float s3 = stateMatrix[rowIdx][kIdx + 3] * expW[kIdx + 3] + kkA[kIdx + 3] * sa + kVec[kIdx + 3] * vVal;
+                    stateMatrix[rowIdx][kIdx] = s0;
+                    stateMatrix[rowIdx][kIdx + 1] = s1;
+                    stateMatrix[rowIdx][kIdx + 2] = s2;
+                    stateMatrix[rowIdx][kIdx + 3] = s3;
+                    o0 += s0 * rVec[kIdx];
+                    o1 += s1 * rVec[kIdx + 1];
+                    o2 += s2 * rVec[kIdx + 2];
+                    o3 += s3 * rVec[kIdx + 3];
                 }
-                outGm_.SetValue(base + static_cast<uint64_t>(vStart + rowIdx), outVal);
+                outGm_.SetValue(base + static_cast<uint64_t>(vStart + rowIdx), (o0 + o1) + (o2 + o3));
             }
         }
 
