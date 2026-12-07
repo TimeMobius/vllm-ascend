@@ -739,3 +739,42 @@ B=2 T=4 H=2 out_err=6.33e-06 state_err=7.60e-06 deterministic=True OK
 **5. 平台约束（决定 mix6/epilogue 不做）**：向量算子在 310P 本 kernel 中不产生结果
 （`Muls` 自检返回全 0，TBuf/TQue 皆然；向量 `Exp` 返回 1.0）。逐元素融合算子即使写成
 AscendC 也只能标量执行，必然慢于 torch 的向量化实现，因此该方向不再投入。
+
+# TP=2 / TP=4 无法抓 ACL 图：已解决（2026-12-07）
+
+## 根因
+
+不是通信算子不可捕获，而是**驱动 event id 资源耗尽**。CANN plog 里的真实错误：
+
+```
+[ERROR] RUNTIME EventIdAlloc: Call driver api halResourceIdAlloc failed, drvRetCode=47
+[ERROR] RUNTIME GenEventId: Failed to allocate event id
+[ERROR] RUNTIME CaptureEventRecord: Create capture event failed
+→ vllm 侧表现为 Not_Supported(EE1016): Stream end capture failed
+```
+
+`drvRetCode=47` 是资源耗尽。触发条件有两条，二者叠加才失败：
+
+1. **捕获尺寸过多**：vLLM 每个尺寸要抓 PIECEWISE + FULL 两套图，TP 下 HCCL 图还会额外占事件；
+   310P 的 event 池很小，实测 **最多 4 个捕获尺寸**（5 个就失败，与 `cudagraph_mode` 无关）。
+2. **设备上有残留**：之前用 `kill -9` 强杀 vllm，worker 进程残留会持续占用 event/流资源，
+   使可用余量更小 —— 这也是为什么同样的配置有时「跑过一次就再也起不来」。
+
+## 解决方案（已验证）
+
+1. **停止实例要杀干净整个进程树**（只杀 API 端口进程会留下 Worker_TPx）；
+   确认 `npu-smi info` 里目标卡无残留进程后再启动；
+2. **捕获尺寸控制在 ≤4 个**，例如 `[1, 4, 16, 64]`：
+   - C1 精确、C2–4 用 4、C5–16 用 16、C17–64 用 64（>64 回退 eager）；
+3. 其余配置与 TP=1 相同（`FULL_AND_PIECEWISE`、`RECUR=ascendc`、`PREFILL_CUDAGRAPH=0`）。
+
+## 验证结果
+
+| 配置 | 抓图 | TTFT 1700 | TTFT 3400 | decode C1 | C8 | C16 |
+|---|---|---|---|---|---|---|
+| TP=1（4→16 尺寸） | ✅ 20 s | 20.7 s | 41.4 s | 21.5 | 111.5 | — |
+| **TP=2（[1,4,16,64]）** | ✅ 8 s | 12.6 s | 24.9 s | 33.5 | 135.3 | 258.8 |
+| **TP=4（[1,4,16,64]）** | ✅ 9 s | **8.4 s** | **16.7 s** | **47.8** | **205.5** | **406.0** |
+
+TP=2/TP=4 均已注册到 9.124 网关（`310p-xk3b-tp2` → :8106、`310p-xk3b-tp4` → :8107），
+网关回环实测返回正确（`中国` / `1+1=2`）。
