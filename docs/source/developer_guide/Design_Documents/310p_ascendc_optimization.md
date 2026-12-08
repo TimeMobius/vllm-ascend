@@ -808,3 +808,16 @@ Xiaoke TP=4 为 8.4 s / 16.7 s。
   而 Qwen 受 MoE 路由与 KV 容量限制（32K 上下文下 KV 仅 347,269 token ≈ 10.6 路并发）。
 
 配置差异需注意：Qwen 为 W8A8 量化、Xiaoke 为 fp16；Qwen KV 347K token vs Xiaoke 数 M token。
+
+## 补充实测（2026-12-09，本机 4×21.5GB）
+
+| 配置 | 结果 |
+|---|---|
+| Qwen3.6-35B-A3B W8A8 **TP=4** | ✅ 权重 9.49 GiB/卡，KV **347,269 token**（32K 上下文），抓图 6 s |
+| Qwen3.6-35B-A3B W8A8 **TP=2** | ❌ **NPU OOM**：`Tried to allocate 194.00 MiB (21.02 GiB cap)` |
+| Xiaoke-5-3B **TP=4 + reference** | ✅ 全量 quanheng 通过（见上表） |
+| Xiaoke-5-3B **TP=4 + AscendC prefill** | ⚠️ **首个请求挂死**（600 s 超时，2/2 复现）；12-07 曾成功跑完一整轮，属不稳定组合 |
+| Xiaoke-5-3B **TP=2 + AscendC** | ✅ 稳定（decode C1 33.5 / C8 135.3 / C16 258.8；TTFT 12.6 / 24.9 s） |
+
+Qwen 的 KV 与上下文强相关：32K → 347K token（≈10.6 路并发）。若把 `max-model-len` 降到 16K，
+KV 可翻倍到约 70 万 token，高并发档位（C64/C128）的 TTFT 会明显改善——这是下一步值得测的旋钮。
