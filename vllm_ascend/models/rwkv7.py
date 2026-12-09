@@ -113,6 +113,91 @@ _BATCHED_PREFILL_MAX_SPREAD = float(
     os.environ.get("VLLM_ASCEND_RWKV7_BATCHED_PREFILL_MAX_SPREAD", "0.0")
 )
 
+# Optional device-timeline profiling for the prefill attention block. The
+# three prefill entry points (``forward_prefill_batch``,
+# ``forward_prefill_cache_all`` and ``forward_prefill_batch_cache_all``) each
+# record one start event, two split events and one end event per layer, which
+# yields the project / scan / finalize segments. Events are recorded on the
+# current stream and only read back once a full model (32 layers) has been
+# collected, so the default path allocates nothing and the profiling path pays
+# one coarse flush per forward instead of a per-segment synchronisation.
+_PREFILL_PROFILE_ENABLED = os.getenv(
+    "VLLM_ASCEND_RWKV7_PREFILL_PROFILE", "0"
+).strip().lower() in ("1", "true", "yes", "on")
+
+
+class _PrefillProfile:
+    """Env-gated project/scan/finalize device timers for one prefill block."""
+
+    SEGMENTS = ("project", "scan", "finalize")
+    LAYERS_PER_FLUSH = 32
+
+    def __init__(self) -> None:
+        self.pending: list[tuple[str, list]] = []
+        self.layers = 0
+        self.announced = False
+
+    @property
+    def enabled(self) -> bool:
+        return _PREFILL_PROFILE_ENABLED
+
+    def begin(self):
+        """Start a four-event timeline for one layer, or ``None`` when off."""
+        if not _PREFILL_PROFILE_ENABLED:
+            return None
+        # Events cannot be created or recorded inside a captured stream.
+        try:
+            if torch.npu.is_current_stream_capturing():
+                return None
+        except Exception:
+            pass
+        if not self.announced:
+            self.announced = True
+            print("[PV] prefill segment profiling is enabled", flush=True)
+        events = [torch.npu.Event(enable_timing=True) for _ in range(4)]
+        events[0].record()
+        return events
+
+    @staticmethod
+    def split(events, index: int) -> None:
+        """Close segment ``index`` (1 = after project, 2 = after scan)."""
+        if events is not None:
+            events[index].record()
+
+    def end(self, tag: str, events) -> None:
+        """Close the finalize segment and flush after a full model's layers."""
+        if events is None:
+            return
+        events[3].record()
+        self.pending.append((tag, events))
+        self.layers += 1
+        if self.layers % self.LAYERS_PER_FLUSH == 0:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self.pending:
+            return
+        grouped: dict[str, list[list]] = {}
+        for tag, events in self.pending:
+            grouped.setdefault(tag, []).append(events)
+        for tag, batches in grouped.items():
+            totals = [0.0, 0.0, 0.0]
+            for events in batches:
+                for seg in range(3):
+                    totals[seg] += events[seg].elapsed_time(events[seg + 1])
+            count = len(batches)
+            means = [total / count for total in totals]
+            print(
+                "[PV] %s layers=%d project=%.2f ms scan=%.2f ms "
+                "finalize=%.2f ms total=%.2f ms"
+                % (tag, count, means[0], means[1], means[2], sum(means)),
+                flush=True,
+            )
+        self.pending = []
+
+
+_PREFILL_PROFILE = _PrefillProfile()
+
 
 def _log_decode_policy_once(attention: nn.Module) -> None:
     """Print the resolved RWKV7 decode policy once per process.
@@ -1343,12 +1428,14 @@ class RWKV7Attention(nn.Module):
         recurrent_state: torch.Tensor | None,
         v_first: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _pv = _PREFILL_PROFILE.begin()
         delta, final_shift_state = token_shift_with_cache(
             hidden_states, cached_shift_state
         )
         r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
             hidden_states, delta, v_first
         )
+        _PREFILL_PROFILE.split(_pv, 1)
         recurrent_output, final_recurrent_state, checkpoint_states = (
             fused_recurrent_rwkv7(
                 r.unsqueeze(0),
@@ -1370,11 +1457,13 @@ class RWKV7Attention(nn.Module):
                 output_checkpoint_states=True,
             )
         )
+        _PREFILL_PROFILE.split(_pv, 2)
         assert final_recurrent_state is not None
         assert checkpoint_states is not None
         output = self._finalize_attention_output(
             recurrent_output.squeeze(0), r, k, v, g, hidden_states.dtype
         )
+        _PREFILL_PROFILE.end("cache_all", _pv)
         return (
             output,
             final_shift_state,
@@ -1393,12 +1482,14 @@ class RWKV7Attention(nn.Module):
         recurrent_state: torch.Tensor | None,
         v_first: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _pv = _PREFILL_PROFILE.begin()
         delta, final_shift_state = token_shift_with_cache_varlen(
             hidden_states, query_start_loc, cached_shift_state
         )
         r, w, k, v, kk, a, g, v_first_out = self._project_recurrent_inputs(
             hidden_states, delta, v_first
         )
+        _PREFILL_PROFILE.split(_pv, 1)
         recurrent_output, final_recurrent_state, checkpoint_states = (
             _rwkv7_prefill_recurrent(
                 r,
@@ -1413,11 +1504,13 @@ class RWKV7Attention(nn.Module):
                 checkpoint_offsets=checkpoint_offsets,
             )
         )
+        _PREFILL_PROFILE.split(_pv, 2)
         assert final_recurrent_state is not None
         assert checkpoint_states is not None
         output = self._finalize_attention_output(
             recurrent_output.squeeze(0), r, k, v, g, hidden_states.dtype
         )
+        _PREFILL_PROFILE.end("batch_cache_all", _pv)
         return (
             output,
             final_shift_state,
@@ -1579,6 +1672,7 @@ class RWKV7Attention(nn.Module):
         recurrent_state: torch.Tensor | None,
         v_first: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _pv = _PREFILL_PROFILE.begin()
         delta, final_shift_state = token_shift_with_cache_varlen(
             hidden_states,
             query_start_loc,
@@ -1589,6 +1683,7 @@ class RWKV7Attention(nn.Module):
             delta,
             v_first,
         )
+        _PREFILL_PROFILE.split(_pv, 1)
 
         recurrent_output, final_recurrent_state, _ = _rwkv7_prefill_recurrent(
             r,
@@ -1600,6 +1695,7 @@ class RWKV7Attention(nn.Module):
             query_start_loc,
             recurrent_state,
         )
+        _PREFILL_PROFILE.split(_pv, 2)
         output = self._finalize_attention_output(
             recurrent_output,
             r,
@@ -1608,6 +1704,7 @@ class RWKV7Attention(nn.Module):
             g,
             hidden_states.dtype,
         )
+        _PREFILL_PROFILE.end("batch", _pv)
         return output, final_shift_state, final_recurrent_state, v_first_out
 
 
