@@ -5,14 +5,23 @@
  * \file rwkv7_alt_recurrent.h
  * \brief 310P recurrent-step kernel (scalar reference implementation).
  *
- * The value dimension is processed in two 32-row halves so the recurrent state
- * (32 x 64 fp32 = 8 KiB) stays under the 310P 16000-byte stack-frame limit; a
- * full 64 x 64 state would need 16384 bytes on its own.
+ * The value dimension is split into vSplits slices by the host tiling (1, 2 or
+ * 4; the choice targets roughly eight blocks per AI core), and each block owns
+ * kHeadDim / vSplits rows of the recurrent state. The slice is stack-resident:
+ * 32 rows x 64 fp32 = 8 KiB stays under the 310P 16000-byte stack-frame limit,
+ * while a full 64 x 64 state would need 16384 bytes on its own.
  *
  * Every operand is read and written with scalar global-memory accesses. There
  * is no unified buffer, no TQue/TPipe and therefore no cross-pipe handshakes to
  * get wrong, which makes this the correctness baseline that a vectorised
  * version has to match.
+ *
+ * Note for triage: a TP=4 first-request hang is NOT this kernel failing to
+ * return. In that failure CANN plog shows
+ * ``rtsNotifyGetExportKey -> 207007 no event resource``, then an HCCL
+ * AllGather transport-init failure (ret=15) and a PTA task-queue CAN_EXIT that
+ * leaves the engine waiting forever; see the 310P event-resource runbook in
+ * docs/source/developer_guide/Design_Documents/310p_ascendc_optimization.md.
  * ------------------------------------------------------------------------- */
 #ifndef RWKV7_ALT_RECURRENT_H
 #define RWKV7_ALT_RECURRENT_H
