@@ -1366,8 +1366,11 @@ kernel 路径 vs torch 路径 **2.31e-4 out / 2.42e-4 state**；vs reference 4.3
    `aclnnRwkv7ChunkFwdH` 会得到 2，别误判。
 6. **chunked 路径与 4 档 capture 不共存**：`CSCAP=[1,4,16,64]` + TP=4 + chunked 会在第一个请求
    2.6 s 内 `EngineDead`，plog 是 `rtsNotifyGetExportKey … no event resource`（207007），
-   伴随 `HcclAllGather`。chunked 比纯 ascendc 多占 HCCL/图资源，**capture 档位降到 3 档以内**
-   （`[1,4,16]` 或复现实验用的 `[1,16]`）。
+   伴随 `HcclAllGather`。chunked 比纯 ascendc 多占 HCCL/图资源，**capture 档位降到 3 档以内**。
+   实测确认（干净窗口、无外部干扰）：`CSCAP=[1,4,16]` + chunked + TP=4 起服务正常，
+   T=3433/3440 各 3 次 prefill（2.26–2.34 s）+ 三条 decode/质量全部通过，
+   整轮日志 **0 条 `207007`、0 条 ERROR、0 次 worker 死亡** → **`[1,4,16]` 是可交付配置**；
+   `[1,4,16,64]` 不可用（C64 那一档拿不到 event）。
 
 ### T=3433 崩溃的复现结论（2026-12-09，2 档 capture）
 
@@ -1375,20 +1378,27 @@ kernel 路径 vs torch 路径 **2.31e-4 out / 2.42e-4 state**；vs reference 4.3
 （无 Python traceback、无 207007/CAN_EXIT/OOM-killer、同毫秒 plog 有 `TBE Subprocess` 报错）。
 在 **2 档 `[1,16]`** 下用同一份代码复测（TP=4、其余配置不变）：
 
-| 请求 | 结果 |
-|---|---|
-| 3424 tok（16×214，整除） | 4 次全部成功 2.291–2.303 s |
-| 3441 tok（非整除） | 3 次全部成功 2.294–2.309 s |
-| 单进程 torch-op 直调 T=3433 与 T=3440（H=10） | 各 3 次成功、逐轮结果 bit-identical、显存稳定 33.9 MB |
+| 请求（干净窗口，2 档 `[1,16]`） | 结果 |
+|---|---|---|
+| **T=3433（精确，非 16 倍数）** | **3 次全部成功 2.316–2.323 s**，engine 存活 |
+| **T=3440（精确，215×16）** | **3 次全部成功 2.253–2.262 s**，engine 存活 |
+| T=3424（16×214）/ 3441 / 3543（冷 shape） | 4/3/2 次全部成功 2.29–2.40 s |
+| 单进程 torch-op 直调 T=3433 与 T=3440（H=10） | 各 3 次成功、逐轮 bit-identical、显存稳定 33.9 MB |
 | 4 进程并发同一冷 shape（T=3456，模拟 TP=4 同时 JIT） | 4 个进程全部成功（各约 144 s 为首次编译） |
+
+上述整轮日志里 `207007` / `no event resource` 出现 **0 次**，`ERROR` 0 条（唯一的
+`Worker proc … died unexpectedly` 来自我自己的 teardown `kill -9`）。
 
 **结论**：
 1. **不是 partial chunk**。wrapper 在进 kernel 前已把每条序列补齐到 chunk=16 的整数倍
    （`nt*16`），kernel 的 `blockTokens` 恒为 16，所以模型路径上不存在 partial chunk；
-   T=3433 与 T=3440 在 kernel 眼里是**同一个** shape。附带发现一个**潜在**越界读（今天无人触发）：
-   adapter 要求 `u` 恰为 `[B,H,4T,V]`，若真喂入 T 非 16 倍数的 seq，kernel 会按
-   `4*ceil(T/16)*16` 行读 u，最多越读 60 行 —— 要么在 adapter 强制补齐，要么让 kernel 钳住
-   最后一块的 u 读取（建议后者，接口上更稳）。
+   T=3433 与 T=3440 在 kernel 眼里是**同一个** shape（3433→3440）。
+   直调验证：`seq=3433`、`u` 按 adapter 要求给 `4T=13732` 行（真 partial chunk，最后一块 9 token）
+   时 **不崩**（3 次成功，5.4–5.8 ms），但 kernel 按 `4*ceil(T/16)*16=13760` 行读 u，**越读 28 行**；
+   这 28 行是最后一块的 pad token，其 k/v 会进 CUBE2 的 2n 行收缩 —— 于是**末状态被越界数据污染**
+   （静默错值，不是崩溃）。wrapper 走的是补齐路径（pad 行为 0），所以模型路径精确。
+   加固建议：kernel 钳住最后一块的 u 读取（或在 adapter 里 `TORCH_CHECK(seq % chunk == 0)`，
+   但前者接口更稳，能让直调也正确）。
 2. **不是新 shape 的 JIT 崩溃**。冷 shape 在服务里首跑没有 150 s 级编译停顿；4 进程并发冷编译
    也能全部完成。`TBE Subprocess … main process disappeared` 是**进程非正常退出时的伴生噪声**
    （正常 `os._exit(0)` 也会打印同样一串），不能当作死因。
