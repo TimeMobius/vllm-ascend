@@ -1598,3 +1598,34 @@ capture 集合加一档 width=8 后（`[1,4,8,16]`），两次独立运行：
 至此 decode 三项的差距收敛为**均匀的 8–12%**（C1 −12%、C4 −9.5%、C8 −7.6%），
 与「每 step 20.95 ms vs Qwen 18.48 ms（+13%）」的固定开销一致 ⇒ 剩下的不是 padding，
 而是**每层非 recurrent 部分的固定开销**，与 prefill 侧 P3（addcmul 合并等）是同一个优化对象。
+
+## `[PV]` 实测定归属：prefill 80% 在 chunked scan，不在非 recurrent（2026-12-10）
+
+用 `VLLM_ASCEND_RWKV7_PREFILL_PROFILE=1`（tp4 的 `6c7da8110`）在 `CSCAP=[1,4,8,16]` + chunked 下测 T=3440，
+**注意 `[PV]` 打印的是每层均值**（`flush()` 里 `total / count`）：
+
+| 段 | 每层 device 时间 | 占 prefill |
+|---|---|---|
+| project | **5.88 ms** | 11% |
+| **scan（chunked）** | **43.35 ms** | **80%** |
+| finalize | 4.68 ms | 9% |
+| 合计 | **53.90 ms** | 1.725 s / 32 层 |
+
+**这推翻了此前「~45 ms/层 在非 recurrent」的推断**：那个 45 ms 是把 chunked scan 的 **host enqueue 21 ms**
+误当成 device 时间估出来的；scan 的 device 时间是它的 2 倍。非 recurrent（project+finalize）一共只有
+**10.6 ms/层**，天花板远小于预期。
+
+### P3（6×addcmul → 1）实测
+project 5.88 → **5.43 ms/层**（−0.45），[PV] 合计 53.90 → 53.55，TTFT 3440 2.139 → **2.118 s**（−1%）。
+逐元素合并对 prefill 只有这么多，因为 project 只占 11%。变换是**逐位精确**的（CPU 自检 fp16/fp32
+`maxdiff=0.0`，见 `/tmp/xk_perf/check_lora_collapse.py` 同类验证）。
+
+decode（同一服务内 3 次重复稳定 ±0.2%）：C1 48.0–48.2、C4 141.5–141.8、C8 235–236 tok/s。
+与 tp4 窗口的 C1 47.57 / C4 148.16 / C8 262.19 相比是**跨窗口对照**：C1 +1.3%，C4/C8 −4%/−10%。
+跨窗口状态不同，**不能据此判定 P3 拖慢 decode**，需要在同一窗口内做 A/B（revert 一条命令）。
+
+### 下一步（真正的目标）
+**scan 的 43.35 ms/层**。其中 kernel 本体只有 ~3.5 ms，其余 ~40 ms 是 torch 侧 WY（15 个 batched `_mm`
+= 45 个 tiny GEMM launch）+ compose 的 device 时间。方向不是「新算子」，而是**把 tiny GEMM 合批**
+（例如 A/B 共用 `f_ai`、P/Q 共用 `f_pi`，把右操作数拼成 `[K,2n]` → 4 个 `_mm` 变 2 个），以及 WY 的
+fp32 大张量 pass 削减。预估 scan 43 → 30 ms 是可达区间。

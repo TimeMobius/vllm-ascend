@@ -1312,19 +1312,18 @@ class RWKV7Attention(nn.Module):
         torch.Tensor,
         torch.Tensor,
     ]:
-        x_r = self.x_r.squeeze(0).squeeze(0)
-        x_w = self.x_w.squeeze(0).squeeze(0)
-        x_k = self.x_k.squeeze(0).squeeze(0)
-        x_v = self.x_v.squeeze(0).squeeze(0)
-        x_a = self.x_a.squeeze(0).squeeze(0)
-        x_g = self.x_g.squeeze(0).squeeze(0)
-
-        xr = hidden_states.addcmul(delta, x_r)
-        xw = hidden_states.addcmul(delta, x_w)
-        xk = hidden_states.addcmul(delta, x_k)
-        xv = hidden_states.addcmul(delta, x_v)
-        xa = hidden_states.addcmul(delta, x_a)
-        xg = hidden_states.addcmul(delta, x_g)
+        # One addcmul for all six mix gates instead of six: the six passes each
+        # re-read hidden_states and delta (~17 MB each at T=3400), while the
+        # stacked form reads both once and writes the same 6x payload.  mixed[i]
+        # is a contiguous [T, H] view, so the projections below are unchanged.
+        x_all = getattr(self, "_mix_x_stacked", None)
+        if x_all is None or x_all.dtype != hidden_states.dtype or x_all.device != hidden_states.device:
+            x_all = torch.cat(
+                [self.x_r, self.x_w, self.x_k, self.x_v, self.x_a, self.x_g], dim=0
+            ).reshape(6, 1, -1).to(dtype=hidden_states.dtype, device=hidden_states.device)
+            self._mix_x_stacked = x_all
+        mixed = torch.addcmul(hidden_states.unsqueeze(0), delta.unsqueeze(0), x_all)
+        xr, xw, xk, xv, xa, xg = mixed[0], mixed[1], mixed[2], mixed[3], mixed[4], mixed[5]
 
         r, _ = self.r_proj(xr)
         w = LOG_DECAY_SCALE * self.w_lora(xw).sigmoid()
