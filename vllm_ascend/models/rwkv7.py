@@ -566,8 +566,11 @@ def _rwkv7_recurrent_scan_varlen(
                     seq_init,
                 )
                 if _asc_debug:
-                    torch.npu.synchronize()
-                    print("[ASCENDC-T] %.2f ms" % ((time.perf_counter() - _asc_t0) * 1e3), flush=True)
+                    # Report the elapsed host-side time without a device
+                    # synchronise: syncing here serialises every layer of the
+                    # prefill and measured ~8x slower end to end, so it is a
+                    # diagnostic trap rather than a neutral probe.
+                    print("[ASCENDC-T-host] %.2f ms" % ((time.perf_counter() - _asc_t0) * 1e3), flush=True)
                 ascn_out.append(seq_out[0])
                 ascn_state.append(seq_final[0])
             if ascn_out:
