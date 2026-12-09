@@ -1356,6 +1356,45 @@ kernel 路径 vs torch 路径 **2.31e-4 out / 2.42e-4 state**；vs reference 4.3
 3. 构建/rsync 期间不要起服务；重启前按规矩杀整棵进程树、`npu-smi` 确认无进程后等 25–30 s；
 4. `gk` 现在是**必需输入**（`[B,H,T,K]` fp32 的 chunk 内 cumsum），adapter 已加
    `TORCH_CHECK`；`g` 也必须给（传 0，VEC1 仍会读它）。
+5. **别在主仓库跑 `build_aclnn.sh`**：主仓库 `csrc/build_aclnn.sh` 的 310P `CUSTOM_OPS_ARRAY`
+   只有 4 个标准算子（`causal_conv1d_v310` / `recurrent_gated_delta_rule_v310` / `chunk_fwd_o_vllm` /
+   `chunk_gated_delta_rule_fwd_h_vllm`），**没有 `rwkv7_alt_recurrent` 与 `rwkv7_chunk_fwd_h`**，
+   跑一次就会把运行树里的包覆写成缺这两个算子的版本，现场表现同样是
+   `aclnnRwkv7ChunkFwdH … not in libopapi.so`。正确顺序永远是：k310 里编译 → rsync 到运行树。校验：
+   `nm -D --defined-only libcust_opapi.so | grep -cE "aclnnRwkv7ChunkFwdH|aclnnRWKV7AltRecurrent"`
+   **应为 4**（两个算子各 2 个符号：`aclnnXxx` 与 `aclnnXxxGetWorkspaceSize`）；只数
+   `aclnnRwkv7ChunkFwdH` 会得到 2，别误判。
+6. **chunked 路径与 4 档 capture 不共存**：`CSCAP=[1,4,16,64]` + TP=4 + chunked 会在第一个请求
+   2.6 s 内 `EngineDead`，plog 是 `rtsNotifyGetExportKey … no event resource`（207007），
+   伴随 `HcclAllGather`。chunked 比纯 ascendc 多占 HCCL/图资源，**capture 档位降到 3 档以内**
+   （`[1,4,16]` 或复现实验用的 `[1,16]`）。
+
+### T=3433 崩溃的复现结论（2026-12-09，2 档 capture）
+
+现场：4 档 capture + chunked，`num_scheduled_tokens=3433` 的 prefill 时 `VllmWorker-2` 静默死亡
+（无 Python traceback、无 207007/CAN_EXIT/OOM-killer、同毫秒 plog 有 `TBE Subprocess` 报错）。
+在 **2 档 `[1,16]`** 下用同一份代码复测（TP=4、其余配置不变）：
+
+| 请求 | 结果 |
+|---|---|
+| 3424 tok（16×214，整除） | 4 次全部成功 2.291–2.303 s |
+| 3441 tok（非整除） | 3 次全部成功 2.294–2.309 s |
+| 单进程 torch-op 直调 T=3433 与 T=3440（H=10） | 各 3 次成功、逐轮结果 bit-identical、显存稳定 33.9 MB |
+| 4 进程并发同一冷 shape（T=3456，模拟 TP=4 同时 JIT） | 4 个进程全部成功（各约 144 s 为首次编译） |
+
+**结论**：
+1. **不是 partial chunk**。wrapper 在进 kernel 前已把每条序列补齐到 chunk=16 的整数倍
+   （`nt*16`），kernel 的 `blockTokens` 恒为 16，所以模型路径上不存在 partial chunk；
+   T=3433 与 T=3440 在 kernel 眼里是**同一个** shape。附带发现一个**潜在**越界读（今天无人触发）：
+   adapter 要求 `u` 恰为 `[B,H,4T,V]`，若真喂入 T 非 16 倍数的 seq，kernel 会按
+   `4*ceil(T/16)*16` 行读 u，最多越读 60 行 —— 要么在 adapter 强制补齐，要么让 kernel 钳住
+   最后一块的 u 读取（建议后者，接口上更稳）。
+2. **不是新 shape 的 JIT 崩溃**。冷 shape 在服务里首跑没有 150 s 级编译停顿；4 进程并发冷编译
+   也能全部完成。`TBE Subprocess … main process disappeared` 是**进程非正常退出时的伴生噪声**
+   （正常 `os._exit(0)` 也会打印同样一串），不能当作死因。
+3. **最可能是 event 资源的另一种表现**：chunked 路径让 4 档 capture 顶到 `no event resource`
+   （tp4 已稳定复现，2.6 s 内 EngineDead）。2 档下同一请求连跑 3–4 次不复现。
+   → 规避：capture 档位 ≤3（`[1,4,16]`），或 `CSCAP=[1,16]` 做定位实验。
 
 ## 下一步性能路线：1.39 s → 0.6–0.8 s（按收益/风险排序，尚未实现）
 
