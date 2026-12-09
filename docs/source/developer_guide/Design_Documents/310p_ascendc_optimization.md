@@ -1067,3 +1067,19 @@ bash /root/xk-home/serve.sh
 约束：所有实验走同一干净启动流程（杀进程树 → `npu-smi` 确认为空 → 等 25–30 s →
 启动/运行期不 rsync 安装包），每轮记录 plog 是否再出 `207007`/`EE1016`；
 cube-scan-kernel 占用 4 卡时不要并行起服务。
+
+### 重大测量口径：310P 的首次调用 JIT 编译（2026-12-09）
+
+同一份 4D contiguous matmul：**首次 13.5 s、第二次 0.5 ms**（非连续 transpose 版首次 5.9 s）。
+原因：310P 对每个「新 op / 新 shape」首次调用都要走 aclnn JIT 编译（产物进 kernel_meta 缓存）。
+
+由此产生三条必须遵守的口径：
+
+1. **TTFT 测量必须 warmup 真实 shape**，否则首次请求把 5–15 s 编译时间算进 TTFT；
+2. **换 T 长度（1700→3400）会触发新一批编译**，每个长度都要单独 warm；
+3. **生产同样受影响**：每个新 shape 的第一个真实请求会异常慢。后续要做「启动后预热脚本」，
+   按常见 prompt 长度（512 / 1700 / 3400）各打一次，纳入部署流程。
+
+附带纠正一个容易用错的锚点：`batched_varlen_scan` 在小 `max-num-batched-tokens` 下测得 861 ms/层，
+但生产配置（`BATCH=8192`）下 reference 的 TTFT 是 8.4 s ≈ **262 ms/层**；两者差 3.3x，
+正好印证了前面「reference 对 BATCH 极敏感」的观察。目标核算必须用生产口径。
