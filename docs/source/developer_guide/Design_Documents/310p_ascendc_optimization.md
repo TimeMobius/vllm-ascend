@@ -1382,3 +1382,20 @@ launch 在这点尺寸下约 0.3 ms）：
 6. **回归护栏**：任何一条改动都用 `VLLM_ASCEND_RWKV7_CHUNKED_CHECK=1` 在真实 prefill 上比
    一遍 kernel 路径 vs torch 路径，误差门槛 2e-3；速度用
    `/root/xk-home/ttft310.py 8110 1700 3400`（双 warmup + 3 次）复现上面两张表。
+
+### ⚠️ 长 prompt 崩溃（2026-12-09，待修）
+
+chunked prefill 上线后，团队 probe 在 3400 档复测时**引擎整体崩溃**：
+
+| 项 | 现象 |
+|---|---|
+| TTFT 1700 | **1.34 s**（3 次一致）→ 独立确认快过 Qwen 的 1.65 s |
+| TTFT 3400 | 第 1 次 2.314 s 正常；第 2 次 no token；第 3 次 HTTP 500；随后 connection refused |
+| 引擎日志 | `Worker proc VllmWorker-2 died unexpectedly (exit code: None)`，当时 `num_scheduled_tokens=3433` |
+| plog | 同一毫秒 `TBE Subprocess[task_distribute] raised error[]`，结尾 `TBE Subprocess ... main process disappeared` |
+| 排除项 | 无 `207007`/`EE1016`/`CAN_EXIT`，无 OOM-killer，worker 死前无 Python traceback → SIGSEGV 级 |
+
+**首要怀疑**：`3433` 不整除 chunk=16（3433/16 = 214.5），**最后一个 partial chunk** 的
+`tokenOffset` / `cu_seqlens` / `u` 的 4T 交错长度 可能越界；次怀疑为新 shape 的 TBE JIT 子进程崩溃。
+验证计划：T=3433（非整除）vs T=3440（=215×16，整除）各跑一次 aclnn 直调；
+若 3440 正常 → workaround「T 向上补齐到 16 的倍数」立即可用。
