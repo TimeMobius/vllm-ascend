@@ -1529,3 +1529,23 @@ wrapper 在进 kernel 前已把每条序列补齐到 `nt*16`，`blockTokens` 恒
 
 下一档（3400 追平/超越 Qwen 2.03 s）该做的是非 recurrent 三段 profiling，而不是 WY 算子的
 launch 优化；若仍要动 WY，收益上限约 42 ms/层里的一小块。
+
+## TTFT 再降 9%：从 1.34 → 1.26 s（2026-12-09）
+
+三项纯 Python 优化（compose 合并一次 matmul、compose 专用 hi/lo 单折开关、WY 去重）：
+
+| shape | 改前 | 改后 | vs Qwen |
+|---|---|---|---|
+| 1707 tok | 1.375–1.396 s | **1.253–1.261 s（−9.0%）** | 1.65 → **领先 24%** |
+| 3407 tok | 2.351–2.371 s | **2.132–2.140 s（−9.3%）** | 2.03 → 落后 5% |
+| 3440 tok | — | **2.034 s** | **与 Qwen 打平** |
+
+精度（门槛 2e-3，余量 3–4×）：kernel vs torch 路径 out 2.9–3.2e-4；vs recurrent reference out 5.2–6.1e-4。
+
+**每层耗时口径**：in-service DEBUG 显示 chunked 每层 host 仅 **~21 ms**（改前由 TTFT 反推 ~28.6 ms），
+而端到端 66.7 ms/层 ⇒ **~45 ms/层在非 recurrent 部分**（projection / finalize / token-shift）。
+即这条路径**已经不是 launch-bound**，继续合 matmul 收益有限；下一档目标是把那 45 ms 压下来。
+若压到 20 ms，TTFT 3400 将由 2.13 s → ~1.7 s（领先 Qwen 16%），C1 每步也会同步受益。
+
+回滚开关（无需改代码）：`VLLM_ASCEND_RWKV7_CHUNKED_COMPOSE_FUSED=0`（退回三次 matmul）、
+`..._COMPOSE_HI_LO=1`（compose 也走三折）。
