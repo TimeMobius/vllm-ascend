@@ -1068,6 +1068,84 @@ bash /root/xk-home/serve.sh
 启动/运行期不 rsync 安装包），每轮记录 plog 是否再出 `207007`/`EE1016`；
 cube-scan-kernel 占用 4 卡时不要并行起服务。
 
+### Decode 实验命令清单（每条一行，用 `/root/xk-home/bench/` 的本地工具）
+
+公共前缀（下文简称 `B=/root/xk-home/bench`）：`B=/root/xk-home/bench`。
+
+**E0｜基线（4 档）**
+```bash
+$B/regress.sh xiaoke5-3b 8109 0,1,2,3 4 --name xiaoke-e0-4cap --capture-sizes "[1,4,16,64]" \
+  --env RECUR=ascendc --env GRAPH=FULL_AND_PIECEWISE --env MAXLEN=16384 --env SEQS=64 \
+  --env BATCH=8192 --env UTIL=0.7 --env MRV2=1 --env VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0
+```
+预期：TTFT 1700 ≈ 5.8–6.3 s，C1 ≈ 47–48 / C4 ≈ 153 / C8 ≈ 199–207；质量 PASS。
+
+**E1｜3 档 `[1,4,16]`：稳定性 3 连 + 吞吐**（重点：C4 回到 ~150，且不挂）
+```bash
+$B/stability.sh xiaoke-e1-3cap 8111 0,1,2,3 4 3 --capture-sizes "[1,4,16]" \
+  --env GRAPH=FULL_AND_PIECEWISE --env RECUR=ascendc --concurrency 4 --probe-last
+```
+预期：3/3 干净（无 207007/EE1016），probe 的 C4 从 2 档的 103.5 回到 ~150，C1/C8 与 4 档同级。
+约 15 分钟（每次启动 4–4.5 min）。
+
+**E2｜`cudagraph_num_of_warmups` 0 / 1 / 2**（对首启稳定性与 C1 抖动）
+```bash
+$B/serve_ctl.sh start xiaoke-e2-w0 8109 0,1,2,3 4 RECUR=ascendc GRAPH=FULL_AND_PIECEWISE MAXLEN=16384 SEQS=64 BATCH=8192 UTIL=0.7 MRV2=1 VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0 'EXTRA_ARGS=--no-enable-prefix-caching --compilation-config={"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,4,16],"cudagraph_num_of_warmups":0}'
+$B/serve_ctl.sh wait 8109 --timeout 1500 && $B/probe.py --port 8109 --model xiaoke5-3b --out /tmp/e2-w0.json
+$B/serve_ctl.sh stop xiaoke-e2-w0
+# 把上面三条里的 w0/0 换成 w1/1、w2/2 再各跑一遍
+```
+坑（实测）：`--compilation-config.cudagraph_num_of_warmups=N` 这种嵌套写法会**整体替换**前一个
+`--compilation-config`（mode/capture_sizes 会变 None，等于关掉图）。所以 E2 必须像上面那样把
+完整 JSON 放进 `EXTRA_ARGS`（它出现在 serve.sh 命令行最后，覆盖前面的），不要单独写嵌套 flag。
+
+**E3｜`max-num-seqs` 32 / 64 / 96**
+```bash
+$B/regress.sh xiaoke5-3b 8109 0,1,2,3 4 --name xiaoke-e3-seqs32 --capture-sizes "[1,4,16,64]" --probe-args "--concurrency 1,4,8,16" \
+  --env RECUR=ascendc --env GRAPH=FULL_AND_PIECEWISE --env MAXLEN=16384 --env SEQS=32 --env BATCH=8192 --env UTIL=0.7 --env MRV2=1 --env VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0
+# SEQS=64、SEQS=96 各改一次再跑；>64 的并发会回退 eager，重点看 C16 是否仍涨、KV 内存是否够
+```
+
+**E4｜`max-num-batched-tokens` 8192 / 16384**
+```bash
+$B/regress.sh xiaoke5-3b 8109 0,1,2,3 4 --name xiaoke-e4-batch16k --capture-sizes "[1,4,16,64]" \
+  --env RECUR=ascendc --env GRAPH=FULL_AND_PIECEWISE --env MAXLEN=16384 --env SEQS=64 \
+  --env BATCH=16384 --env UTIL=0.7 --env MRV2=1 --env VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0
+```
+对照 BATCH=8192 的 E0：ascendc 的 TTFT 对 BATCH 不敏感（5.80 s @8192 vs 6.21 s @2048），
+重点看长 prompt 的 chunk 数与 C8。
+
+**E5｜每步 kernel 数（torch profiler trace）**
+```bash
+mkdir -p /tmp/xkprof && $B/serve_ctl.sh start xiaoke-e5-prof 8109 0,1,2,3 4 RECUR=ascendc GRAPH=FULL_AND_PIECEWISE MAXLEN=16384 SEQS=64 BATCH=8192 UTIL=0.7 MRV2=1 VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0 'EXTRA_ARGS=--no-enable-prefix-caching --profiler-config.profiler=torch --profiler-config.torch_profiler_dir=/tmp/xkprof'
+$B/serve_ctl.sh wait 8109 --timeout 1500 && curl -s -X POST http://127.0.0.1:8109/start_profile && $B/probe.py --port 8109 --model xiaoke5-3b --skip-ttft --skip-quality --concurrency 8 --decode-tokens 64 && curl -s -X POST http://127.0.0.1:8109/stop_profile
+python3 - <<'PY'
+import glob, gzip, json, collections
+path = sorted(glob.glob('/tmp/xkprof/**/*.pt.trace.json*', recursive=True))[-1]
+opener = gzip.open if path.endswith('.gz') else open
+trace = json.load(opener(path, 'rt'))
+events = trace.get('traceEvents', trace)
+kern = [e for e in events if e.get('cat') in ('kernel', 'Kernel') and e.get('ph') == 'X' and e.get('dur')]
+cnt = collections.Counter(e.get('name', '?') for e in kern)
+dur = collections.Counter()
+for e in kern:
+    dur[e.get('name', '?')] += e.get('dur', 0)
+print('total kernel events:', len(kern), 'unique:', len(cnt))
+for name, n in cnt.most_common(30):
+    print('%6d  %9.1f us  %s' % (n, dur[name], name))
+PY
+```
+读法：`total kernel events / decode 步数` = 每步 kernel 数；重点看 `gather_ssm_states`、
+state scatter、shift-cache 的 `index_select/index_copy_`、每层两次 HCCL 是否排在前面。
+
+**E6｜每步时间构成**：复用 E5 的 trace，把 kernel 时长按名字聚合（同一段脚本把 `dur` 排序打印），
+即可给出「recurrent scan / HCCL / 线性层 / elementwise / sampler」各占多少；对比 E5 的 kernel 数
+判断是 launch bound 还是带宽 bound。
+
+**E7｜Qwen 对照**：Qwen 容器（`serve_ctl.sh start qwen-e7 ...`）与 xiaoke 用同一 `probe.py` 口径
+对比 C1/C4/C8（已知 Qwen C1 54.1 / C4 163.6 / C8 283.7）；Qwen 侧 trace 需要容器内 vLLM 也开
+`--profiler-config`，暂列可选。
+
 ### 重大测量口径：310P 的首次调用 JIT 编译（2026-12-09）
 
 同一份 4D contiguous matmul：**首次 13.5 s、第二次 0.5 ms**（非连续 transpose 版首次 5.9 s）。
