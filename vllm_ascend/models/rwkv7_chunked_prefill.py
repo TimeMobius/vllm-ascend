@@ -72,6 +72,43 @@ def set_hi_lo(enabled: bool) -> None:
     _HI_LO = bool(enabled)
 
 
+# Output-composition switches.  The state path (u_wy / solve) always keeps the
+# three-term hi/lo split; only the one-shot output projection may fold it away.
+#   VLLM_ASCEND_RWKV7_CHUNKED_COMPOSE_FUSED=0  -> keep the 3 separate matmuls
+#   VLLM_ASCEND_RWKV7_CHUNKED_COMPOSE_HI_LO=1  -> keep the 3-term split there too
+_COMPOSE_FUSED = os.environ.get("VLLM_ASCEND_RWKV7_CHUNKED_COMPOSE_FUSED", "1") == "1"
+_COMPOSE_HI_LO = os.environ.get("VLLM_ASCEND_RWKV7_CHUNKED_COMPOSE_HI_LO", "0") == "1"
+
+_TRI_CACHE: dict = {}
+_EYE_CACHE: dict = {}
+
+
+def _tri_masks(n: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Strict / non-strict lower-triangular masks, cached per (n, device)."""
+    key = (n, str(device))
+    hit = _TRI_CACHE.get(key)
+    if hit is None:
+        idx = torch.arange(n, device=device)
+        hit = ((idx[:, None] > idx[None, :]).to(torch.float32),
+               (idx[:, None] >= idx[None, :]).to(torch.float32))
+        _TRI_CACHE[key] = hit
+    return hit
+
+
+def _eye(n: int, device) -> torch.Tensor:
+    key = (n, str(device))
+    hit = _EYE_CACHE.get(key)
+    if hit is None:
+        hit = torch.eye(n, device=device, dtype=torch.float32)
+        _EYE_CACHE[key] = hit
+    return hit
+
+
+def _mm_single(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """One fp16x fp16 product accumulated in fp32: a third of :func:`_mm`'s launches."""
+    return torch.matmul(a.half().float(), b.half().float())
+
+
 def _mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     if not _HI_LO:
         return torch.matmul(a, b)
@@ -171,9 +208,7 @@ def chunked_varlen_scan(
     decay_prev = decay - w_p
     l_b, lp_b = _bh(decay), _bh(decay_prev)
 
-    idx = torch.arange(n, device=dev)
-    strict = (idx[:, None] > idx[None, :]).to(torch.float32)
-    le = (idx[:, None] >= idx[None, :]).to(torch.float32)
+    strict, le = _tri_masks(n, dev)
 
     mat_a = torch.zeros(num_seq * nt, num_heads, n, n, device=dev, dtype=torch.float32)
     mat_b = torch.zeros_like(mat_a)
@@ -183,18 +218,24 @@ def chunked_varlen_scan(
         p1 = min(p0 + row_block, n)
         ref = torch.zeros_like(lp_b[:, :, p0:p0 + 1]) if p0 == 0 else lp_b[:, :, p0 - 1:p0]
         ref_o = l_b[:, :, p0:p0 + 1]
+        # one exp per reference point, shared by the b/k (and P/Q) pairs
+        e_ref = torch.exp(ref - l_b)
+        e_ref_o = torch.exp(ref_o - l_b)
         f_ai = kk_b[:, :, p0:p1] * torch.exp(lp_b[:, :, p0:p1] - ref)
         f_pi = r_b[:, :, p0:p1] * torch.exp(l_b[:, :, p0:p1] - ref_o)
         mask_lt = strict[p0:p1].reshape(1, 1, p1 - p0, n)
         mask_le = le[p0:p1].reshape(1, 1, p1 - p0, n)
-        mat_a[:, :, p0:p1] = _mm(f_ai, (b_b * torch.exp(ref - l_b)).transpose(-1, -2)) * mask_lt
-        mat_b[:, :, p0:p1] = _mm(f_ai, (k_b * torch.exp(ref - l_b)).transpose(-1, -2)) * mask_lt
-        mat_p[:, :, p0:p1] = _mm(f_pi, (b_b * torch.exp(ref_o - l_b)).transpose(-1, -2)) * mask_le
-        mat_q[:, :, p0:p1] = _mm(f_pi, (k_b * torch.exp(ref_o - l_b)).transpose(-1, -2)) * mask_le
+        mat_a[:, :, p0:p1] = _mm(f_ai, (b_b * e_ref).transpose(-1, -2)) * mask_lt
+        mat_b[:, :, p0:p1] = _mm(f_ai, (k_b * e_ref).transpose(-1, -2)) * mask_lt
+        mat_p[:, :, p0:p1] = _mm(f_pi, (b_b * e_ref_o).transpose(-1, -2)) * mask_le
+        mat_q[:, :, p0:p1] = _mm(f_pi, (k_b * e_ref_o).transpose(-1, -2)) * mask_le
 
-    eye = torch.eye(n, device=dev, dtype=torch.float32)
-    mat_m = eye + mat_a
-    rhs = torch.cat([torch.exp(lp_b) * kk_b, -_mm(mat_b, v_b)], dim=-1)
+    mat_a += _eye(n, dev)
+    mat_m = mat_a
+    rhs = torch.empty((num_seq * nt, num_heads, n, key_dim + value_dim),
+                      device=dev, dtype=torch.float32)
+    rhs[..., :key_dim] = torch.exp(lp_b) * kk_b
+    rhs[..., key_dim:] = -_mm(mat_b, v_b)
     sol = _solve_lower_blocks(mat_m, rhs, solve_block)
     w_wy, u_wy = sol[..., :key_dim], sol[..., key_dim:]
 
@@ -229,7 +270,7 @@ def chunked_varlen_scan(
     kernel_out = None
     if use_kernel and _kernel_ready(r, num_seq, n, key_dim):
         kernel_out = _kernel_chunk_scan(
-            w5, u5, v5, b_b, k_b, l_b, r5, s0_k,
+            w5, u5, v5, b_dec, k_dec, l_b, s0_k,
             n, num_heads, key_dim, value_dim, dev,
         )
     for c in range(nt if kernel_out is None else 0):
@@ -248,12 +289,20 @@ def chunked_varlen_scan(
                  + _mm(bdt_c, sac)
                  + _mm(kdt_c, v_c))
     if kernel_out is not None:
-        sa, o_inter, state = kernel_out
+        sa, h_flat, state = kernel_out
+        if _COMPOSE_FUSED:
+            # o = [exp(L) r | P | Q] @ [h ; sa ; v]: one batched matmul instead of
+            # three (9 launches -> 3, or 1 with the single-fold product).
+            lhs = torch.cat((torch.exp(l_b) * r_b, mat_p, mat_q), dim=-1)
+            rhs_o = torch.cat((h_flat, sa, v_b), dim=-2)
+            out = _mm(lhs, rhs_o) if _COMPOSE_HI_LO else _mm_single(lhs, rhs_o)
+        else:
+            out = (_mm(torch.exp(l_b) * r_b, h_flat)
+                   + _mm(mat_p, sa) + _mm(mat_q, v_b))
     else:
         sa = torch.stack(sa_list, dim=0).permute(1, 0, 2, 3, 4).reshape(num_seq * nt, num_heads, n, value_dim)
         o_inter = torch.stack(oi_list, dim=0).permute(1, 0, 2, 3, 4).reshape(num_seq * nt, num_heads, n, value_dim)
-
-    out = o_inter + _mm(mat_p, sa) + _mm(mat_q, v_b)
+        out = o_inter + _mm(mat_p, sa) + _mm(mat_q, v_b)
     result = torch.zeros((total, num_heads, value_dim), device=dev, dtype=torch.float32)
     out_p = out.view(num_seq, nt, num_heads, n, value_dim).permute(0, 1, 3, 2, 4)
     for i, length in enumerate(lengths):
@@ -303,10 +352,9 @@ def _kernel_chunk_scan(
     w5: torch.Tensor,
     u5: torch.Tensor,
     v5: torch.Tensor,
-    b_b: torch.Tensor,
-    k_b: torch.Tensor,
+    b_dec: torch.Tensor,
+    k_dec: torch.Tensor,
     l_b: torch.Tensor,
-    r5: torch.Tensor,
     s0: torch.Tensor,
     chunk: int,
     num_heads: int,
@@ -316,17 +364,16 @@ def _kernel_chunk_scan(
 ):
     """Run one kernel launch in place of the inter-chunk state loop.
 
-    ``u5``/``v5``/``r5`` are chunk-major ``[nt, nseq, H, n, *]``, while ``b_b`` /
-    ``k_b`` / ``l_b`` are sequence-major ``[nseq*nt, H, n, *]``.  Returns ``sa``
-    and ``o_inter`` in the caller's chunk-major layout, plus the final state
-    ``[nseq, H, K, V]``.
+    ``u5``/``v5`` are chunk-major ``[nt, nseq, H, n, *]``, while ``b_dec`` /
+    ``k_dec`` / ``l_b`` are sequence-major ``[nseq*nt, H, n, *]``.  Returns
+    ``sa`` and the chunk-start states ``h`` in the caller's ``[nseq*nt, H, ...]``
+    layout, plus the final state ``[nseq, H, K, V]``.
     """
     import torch_npu  # noqa: F401
 
     nseq = s0.shape[0]
-    nt = r5.shape[0]
+    nt = l_b.shape[0] // nseq
     n = chunk
-    d = torch.exp(l_b[:, :, -1:, :] - l_b)          # [nseq*nt, H, n, K]
 
     def _seq_major(x: torch.Tensor, cast) -> torch.Tensor:
         # [nseq*nt, H, n, D] -> [nseq, H, nt*n, D]
@@ -346,10 +393,16 @@ def _kernel_chunk_scan(
         # interleaved per chunk (the kernel walks 4*n rows per chunk).
         return x.view(nseq, num_heads, nt, n, x.shape[-1])
 
-    kd = _seq_major(d * k_b, torch.float16)
+    def _as_chunks(x: torch.Tensor) -> torch.Tensor:
+        # [nseq, H, nt*n, D] -> [nseq, H, nt, n, D] so the four u blocks can be
+        # interleaved per chunk (the kernel walks 4*n rows per chunk).
+        return x.view(nseq, num_heads, nt, n, x.shape[-1])
+
+    # b_dec / k_dec already carry the per-channel decay from the caller: nothing is
+    # recomputed here, and both key blocks reuse them.
     u_blocks = torch.stack(
         [_as_chunks(_chunk_major(u5)), _as_chunks(_chunk_major(v5)),
-         _as_chunks(_seq_major(d * b_b, torch.float16)), _as_chunks(kd)],
+         _as_chunks(_seq_major(b_dec, torch.float16)), _as_chunks(_seq_major(k_dec, torch.float16))],
         dim=3,
     )                                                # [nseq, H, nt, 4, n, V]
     u_in = u_blocks.reshape(nseq, num_heads, nt * 4 * n, value_dim).contiguous()
@@ -357,7 +410,7 @@ def _kernel_chunk_scan(
     gk_in = _seq_major(l_b, torch.float32)           # [nseq, H, T, K]
 
     h, v_new, final_state = torch.ops._C_ascend.npu_rwkv7_chunk_fwd_h(
-        kd,                       # k slot: the kernel takes both keys from u
+        _seq_major(k_dec, torch.float16),   # k slot: unused, both keys live in u
         _chunk_major(w5),         # w = w_wy (the solved WY transform)
         u_in,
         g_in,
@@ -366,15 +419,11 @@ def _kernel_chunk_scan(
         True,
         chunk,
     )
-    h5 = h.float().permute(2, 0, 1, 3, 4).contiguous()             # [nt, nseq, H, K, V]
-    sa5 = (v_new.float().view(nseq, num_heads, nt, n, value_dim)
-                .permute(2, 0, 1, 3, 4).contiguous())              # [nt, nseq, H, n, V]
-    l5 = l_b.view(nseq, nt, num_heads, n, key_dim).permute(1, 0, 2, 3, 4)
-    o_inter = _mm(torch.exp(l5) * r5, h5)                          # [nt, nseq, H, n, V]
-
-    def _flat(x: torch.Tensor) -> torch.Tensor:
-        # [nt, nseq, H, n, V] -> [nseq*nt, H, n, V] (the caller's chunk order)
-        return (x.permute(1, 0, 2, 3, 4)
-                 .reshape(nseq * nt, num_heads, n, value_dim).contiguous())
-
-    return _flat(sa5), _flat(o_inter), final_state.float()
+    # Kernel outputs land directly in the caller's (seq, chunk) batched layout, so
+    # the output composition can fuse P/Q without another permute.
+    h_flat = (h.float().permute(0, 2, 1, 3, 4)
+               .reshape(nseq * nt, num_heads, key_dim, value_dim).contiguous())
+    sa_flat = (v_new.float().view(nseq, num_heads, nt, n, value_dim)
+                    .permute(0, 2, 1, 3, 4)
+                    .reshape(nseq * nt, num_heads, n, value_dim).contiguous())
+    return sa_flat, h_flat, final_state.float()

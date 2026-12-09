@@ -1506,3 +1506,26 @@ wrapper 在进 kernel 前已把每条序列补齐到 `nt*16`，`blockTokens` 恒
 
 **符号校验口径修正**：每个 aclnn 算子只有 2 个符号（`aclnnXxx` + `aclnnXxxGetWorkspaceSize`），
 所以校验命令应为 `grep -cE "aclnnRwkv7ChunkFwdH|aclnnRWKV7AltRecurrent"` → **4**（不是每个 4 个）。
+
+## chunked prefill 第一批性能改动实测（2026-12-10）
+
+三项低风险改动（compose 合并一次 matmul、compose 专用 hi/lo 开关、WY 去重）：
+`vllm_ascend/models/rwkv7_chunked_prefill.py` 单文件 +88/−39，无算子改动、无需重建。
+
+| 指标 | 改前 | 改后 | 变化 |
+|---|---|---|---|
+| TTFT 1707 tok | 1.375–1.396 s | **1.253–1.261 s** | −9% |
+| TTFT 3407 tok | 2.351–2.371 s | **2.132–2.140 s** | −9.3% |
+| chunked 路径每层（in-service，T=3440/T=1707，DEBUG host） | ~28.6 ms（由 TTFT 反推） | **20.5–22.6 ms** | ~−25% |
+| 精度 vs `rwkv7_recurrent_reference`（T=1712/3440） | 4.4e-4 / 5.5e-4 | **5.2e-4–6.1e-4（out）/ 4.9e-4–5.5e-4（state）** | 过 2e-3 门禁 |
+| kernel vs torch 路径 | 2.3e-4 / 2.4e-4 | **2.9e-4–3.2e-4 / 2.4e-4–2.6e-4** | 未退化 |
+
+两个反直觉结论（决定下一步方向）：
+1. **这条路径已经不是 launch-bound**：in-service 每层 host enqueue 只有 ~21 ms，而每层端到端
+   63.6 ms（2.034 s / 32 层）→ 其余 ~42 ms/层在**非 recurrent 部分**（投影 / finalize /
+   token shift），这才是 3400 档 TTFT 现在的主要成本。继续抠 launch 数收益有限。
+2. 单进程独立 harness 量到的每层（36.2 → 34.8 ms @T=1712）**低估**了真实收益，因为 harness 的
+   同步方式与 service 不同；**以 service 内 TTFT 与 DEBUG host 计时为准**。
+
+下一档（3400 追平/超越 Qwen 2.03 s）该做的是非 recurrent 三段 profiling，而不是 WY 算子的
+launch 优化；若仍要动 WY，收益上限约 42 ms/层里的一小块。
