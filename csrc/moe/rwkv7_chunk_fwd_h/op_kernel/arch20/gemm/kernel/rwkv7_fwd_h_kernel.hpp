@@ -1,0 +1,525 @@
+/**
+ * Copyright (c) 2026 Tianjin University, Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * the BSD 3-Clause License (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ */
+
+#define CATLASS_ARCH 2201
+#define CATLASS_UNIFIED_CORE 1
+
+#include "catlass/arch/arch.hpp"
+#include "catlass/arch/cross_core_sync.hpp"
+#include "catlass/arch/resource.hpp"
+#include "catlass/catlass.hpp"
+#include "catlass/epilogue/block/block_epilogue.hpp"
+#include "../../epilogue/block/block_epilogue_rwkv7_fwdh_update.hpp"
+#include "../../epilogue/block/block_epilogue_rwkv7_fwdh_vnew.hpp"
+#include "catlass/gemm/block/block_mmad.hpp"
+#include "kernel_utils/block/block_mmad_pingpong_tla_multi.hpp"
+#include "catlass/gemm/block/block_swizzle.hpp"
+#include "../block/block_scheduler_rwkv7_fwd_h.hpp"
+#include "catlass/gemm/dispatch_policy.hpp"
+#include "catlass/gemm/gemm_type.hpp"
+#include "catlass/layout/layout.hpp"
+#include "catlass/gemm_coord.hpp"
+#include "tla/tensor.hpp"
+#include "tla/layout.hpp"
+#include "tla/tensor.hpp"
+
+using _0 = tla::Int<0>;
+using _1 = tla::Int<1>;
+using _2 = tla::Int<2>;
+using _4 = tla::Int<4>;
+using _8 = tla::Int<8>;
+using _16 = tla::Int<16>;
+using _32 = tla::Int<32>;
+using _64 = tla::Int<64>;
+using _128 = tla::Int<128>;
+using _256 = tla::Int<256>;
+using _512 = tla::Int<512>;
+using _1024 = tla::Int<1024>;
+using _2048 = tla::Int<2048>;
+using _4096 = tla::Int<4096>;
+using _8192 = tla::Int<8192>;
+using _16384 = tla::Int<16384>;
+using _32768 = tla::Int<32768>;
+using _65536 = tla::Int<65536>;
+
+
+
+
+#include "kernel_operator.h"
+using namespace Catlass;
+using namespace tla;
+
+namespace Catlass::Gemm::Kernel {
+
+template<
+    typename INPUT_TYPE,
+    typename G_TYPE,
+    typename STATE_TYPE,
+    typename WORKSPACE_TYPE
+>
+class Rwkv7FwdHKernel {
+public:
+    
+    using ArchTag = Arch::AtlasA2;
+    using CubeScheduler = typename Catlass::Gemm::Block::BlockSchedulerRwkv7FwdHCube;
+    using VecScheduler = typename Catlass::Gemm::Block::BlockSchedulerRwkv7FwdHVec;
+
+    using DispatchPolicyTla = Gemm::MmadPingpongTlaMulti<ArchTag, true, false>;
+    using L1TileShapeTla = Shape<_128, _128, _128>;
+    using L0TileShapeTla = L1TileShapeTla;
+
+    using WType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
+    using HType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
+    using VworkType = Gemm::GemmType<WORKSPACE_TYPE, layout::RowMajor>;
+    using KType = Gemm::GemmType<INPUT_TYPE, layout::ColumnMajor>;
+    using HworkType = Gemm::GemmType<WORKSPACE_TYPE, layout::RowMajor>;
+    using VType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
+    using GType = Gemm::GemmType<G_TYPE, layout::RowMajor>;
+    using UType = Gemm::GemmType<INPUT_TYPE, layout::RowMajor>;
+    using FinalStateType = Gemm::GemmType<STATE_TYPE, layout::RowMajor>;
+
+    // cube 1
+    using TileCopyWH = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, INPUT_TYPE, layout::RowMajor, INPUT_TYPE, layout::RowMajor, WORKSPACE_TYPE, layout::RowMajor>;
+    using BlockMmadWH = Gemm::Block::BlockMmadTla<DispatchPolicyTla, L1TileShapeTla, L0TileShapeTla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyWH>;
+
+    // cube 2
+    using TileCopyKV = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, INPUT_TYPE, layout::ColumnMajor, INPUT_TYPE, layout::RowMajor, WORKSPACE_TYPE, layout::RowMajor>;
+    using BlockMmadKV = Gemm::Block::BlockMmadTla<DispatchPolicyTla, L1TileShapeTla, L0TileShapeTla, INPUT_TYPE, INPUT_TYPE, WORKSPACE_TYPE, void, TileCopyKV>;
+
+    // vec 1
+    using DispatchPolicyRwkv7FwdHVnew = Epilogue::EpilogueAtlasRwkv7FwdHVnew;
+    using EpilogueRwkv7FwdHVnew = Epilogue::Block::BlockEpilogue<DispatchPolicyRwkv7FwdHVnew, VType, GType, UType, VworkType>;
+
+    // vec 2
+    using DispatchPolicyRwkv7FwdHUpdate = Epilogue::EpilogueAtlasRwkv7FwdHUpdate;
+    using EpilogueRwkv7FwdHUpdate = Epilogue::Block::BlockEpilogue<DispatchPolicyRwkv7FwdHUpdate, HType, GType, HType, HworkType, FinalStateType>;
+
+    using Rwkv7FwdHOffsets = Catlass::Gemm::Block::Rwkv7FwdHOffsets;
+
+    using ElementK = INPUT_TYPE;
+    using ElementW = INPUT_TYPE;
+    using ElementU = INPUT_TYPE;
+    using ElementG = G_TYPE;
+    using ElementH = INPUT_TYPE;
+    using ElementV = INPUT_TYPE;
+    using ElementVWork = WORKSPACE_TYPE;
+    using ElementHWork = WORKSPACE_TYPE;
+    using ElementKV = INPUT_TYPE;
+    using ElementVDec = INPUT_TYPE;
+    using ElementInitialState = STATE_TYPE;
+    using ElementFinalState = STATE_TYPE;
+    
+    using LayoutW = Catlass::layout::RowMajor;
+    using LayoutH = Catlass::layout::RowMajor;
+    using LayoutV = Catlass::layout::RowMajor;
+    using LayoutK = Catlass::layout::ColumnMajor;
+
+    
+    uint32_t batch;
+    uint32_t seqlen;
+    uint32_t kNumHead;
+    uint32_t vNumHead;
+    uint32_t kHeadDim;
+    uint32_t vHeadDim;
+    uint32_t chunkSize;
+    uint32_t initalStateStride0;
+    bool useInitialState;
+    bool storeFinalState;
+    uint32_t isVariedLen;
+    uint32_t shapeBatch;
+    uint32_t tokenBatch;
+    uint32_t vWorkspaceOffset;
+    uint32_t vUpdateWorkspaceOffset;
+    uint32_t hWorkspaceOffset;
+    uint32_t hWorkspace2Offset;
+    uint32_t vDecayWorkspaceOffset;
+    uint32_t numSeqWorkspaceOffset;
+    uint32_t numChunksWorkspaceOffset;
+    
+    AscendC::GlobalTensor<ElementK> gmK;
+    AscendC::GlobalTensor<ElementW> gmW;
+    AscendC::GlobalTensor<ElementU> gmU;
+    AscendC::GlobalTensor<ElementG> gmG;
+    AscendC::GlobalTensor<ElementG> gmGk;
+    AscendC::GlobalTensor<ElementInitialState> gmInitialState;
+    AscendC::GlobalTensor<ElementH> gmH;
+    AscendC::GlobalTensor<ElementV> gmV;
+    AscendC::GlobalTensor<ElementFinalState> gmFinalState;
+    AscendC::GlobalTensor<ElementVWork> gmVWorkspace;
+    AscendC::GlobalTensor<ElementV> gmVUpdateWorkspace;
+    AscendC::GlobalTensor<ElementHWork> gmHWorkspace;
+    AscendC::GlobalTensor<ElementHWork> gmHWorkspace2;
+    AscendC::GlobalTensor<ElementKV> gmKV;
+    AscendC::GlobalTensor<ElementVDec> gmVDec;
+    AscendC::GlobalTensor<ElementVWork> gmVDecayWorkspace;
+    
+    AscendC::GlobalTensor<int64_t> gmSeqlen;
+    AscendC::GlobalTensor<int64_t> gmNumSeq;
+    AscendC::GlobalTensor<int64_t> gmNumChunks;
+
+    CubeScheduler cubeBlockScheduler;
+    VecScheduler vecBlockScheduler;
+
+    Arch::Resource<ArchTag> resource;
+
+
+    __aicore__ inline Rwkv7FwdHKernel() {}
+
+    __aicore__ inline void Init(GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR gk, GM_ADDR inital_state, GM_ADDR cu_seqlens, GM_ADDR chunk_indices,
+        GM_ADDR h, GM_ADDR v_new, GM_ADDR final_state, GM_ADDR tiling, GM_ADDR user) {
+        
+        __gm__ Rwkv7ChunkFwdHTilingData *__restrict gdnFwdHTilingData = reinterpret_cast<__gm__ Rwkv7ChunkFwdHTilingData *__restrict>(tiling);
+
+        batch = gdnFwdHTilingData->batch;
+        seqlen = gdnFwdHTilingData->seqlen;
+        kNumHead = gdnFwdHTilingData->kNumHead;
+        vNumHead = gdnFwdHTilingData->vNumHead;
+        kHeadDim = gdnFwdHTilingData->kHeadDim;
+        vHeadDim = gdnFwdHTilingData->vHeadDim;
+        chunkSize = gdnFwdHTilingData->chunkSize;
+        // Contiguous state layout: stride equals vHeadDim (initalStateStride0 attr removed).
+        initalStateStride0 = gdnFwdHTilingData->vHeadDim;
+        useInitialState = gdnFwdHTilingData->useInitialState;
+        storeFinalState = gdnFwdHTilingData->storeFinalState;
+        isVariedLen = gdnFwdHTilingData->isVariedLen;
+        shapeBatch = gdnFwdHTilingData->shapeBatch;
+        tokenBatch = gdnFwdHTilingData->tokenBatch;
+        vWorkspaceOffset = gdnFwdHTilingData->vWorkspaceOffset;
+        vUpdateWorkspaceOffset = gdnFwdHTilingData->vUpdateWorkspaceOffset;
+        hWorkspaceOffset = gdnFwdHTilingData->hWorkspaceOffset;
+        hWorkspace2Offset = gdnFwdHTilingData->hWorkspace2Offset;
+        vDecayWorkspaceOffset = gdnFwdHTilingData->vDecayWorkspaceOffset;
+        numSeqWorkspaceOffset = gdnFwdHTilingData->numSeqWorkspaceOffset;
+        numChunksWorkspaceOffset = gdnFwdHTilingData->numChunksWorkspaceOffset;
+        
+        gmK.SetGlobalBuffer((__gm__ ElementK *)k);
+        gmW.SetGlobalBuffer((__gm__ ElementW *)w);
+        gmU.SetGlobalBuffer((__gm__ ElementU *)u);
+        gmG.SetGlobalBuffer((__gm__ ElementG *)g);
+        gmGk.SetGlobalBuffer((__gm__ ElementG *)gk);
+        gmInitialState.SetGlobalBuffer((__gm__ ElementInitialState *)inital_state);
+        gmH.SetGlobalBuffer((__gm__ ElementH *)h);
+        gmV.SetGlobalBuffer((__gm__ ElementV *)v_new);
+        gmFinalState.SetGlobalBuffer((__gm__ ElementFinalState *)final_state);
+        gmVWorkspace.SetGlobalBuffer((__gm__ ElementVWork *)(user + vWorkspaceOffset));
+        gmVUpdateWorkspace.SetGlobalBuffer((__gm__ ElementV *)(user + vUpdateWorkspaceOffset));
+        gmHWorkspace.SetGlobalBuffer((__gm__ ElementHWork *)(user + hWorkspaceOffset));
+        gmHWorkspace2.SetGlobalBuffer((__gm__ ElementHWork *)(user + hWorkspace2Offset));
+        gmKV.SetGlobalBuffer((__gm__ ElementKV *)u);
+        gmVDec.SetGlobalBuffer((__gm__ ElementVDec *)u);
+
+        gmSeqlen.SetGlobalBuffer((__gm__ int64_t *)cu_seqlens);
+        gmNumSeq.SetGlobalBuffer((__gm__ int64_t *)(user + numSeqWorkspaceOffset));
+        gmNumChunks.SetGlobalBuffer((__gm__ int64_t *)(user + numChunksWorkspaceOffset));
+
+        cubeBlockScheduler.Init(cu_seqlens, chunk_indices, tiling, user);
+        // The u input carries [u_wy | vdec] along the time axis; vdec starts at
+        // token totalTokens of the same tensor.
+        gmVDec.SetGlobalBuffer((__gm__ ElementVDec *)u + static_cast<uint64_t>(cubeBlockScheduler.totalTokens) * vHeadDim);
+        gmVDecayWorkspace.SetGlobalBuffer((__gm__ ElementVWork *)(user + vDecayWorkspaceOffset));
+    }
+    
+    __aicore__ inline void Process() {
+        ProcessUnifiedCore();
+    }
+
+    __aicore__ inline void ProcessUnifiedCore() {
+        uint32_t coreNum = AscendC::GetBlockNum();
+
+        BlockMmadWH blockMmadWH(resource);
+        BlockMmadKV blockMmadKV(resource);
+        EpilogueRwkv7FwdHVnew epilogueRwkv7FwdHVnew(resource);
+
+        auto wLayout = tla::MakeLayout<ElementW, LayoutW>(shapeBatch * kNumHead * cubeBlockScheduler.totalTokens, kHeadDim);
+        auto hLayout = tla::MakeLayout<ElementH, LayoutH>(shapeBatch * vNumHead * cubeBlockScheduler.totalChunks * kHeadDim, vHeadDim);
+        auto vLayout = tla::MakeLayout<ElementVWork, LayoutV>(coreNum * chunkSize * PING_PONG_STAGES, vHeadDim);
+        auto kLayout = tla::MakeLayout<ElementK, LayoutK>(kHeadDim, shapeBatch * kNumHead * cubeBlockScheduler.totalTokens);
+        auto kvLayout = tla::MakeLayout<ElementKV, LayoutK>(kHeadDim, shapeBatch * kNumHead * cubeBlockScheduler.totalTokens);
+        auto vdecLayout = tla::MakeLayout<ElementVDec, LayoutV>(shapeBatch * vNumHead * cubeBlockScheduler.totalTokens, vHeadDim);
+        auto vworkLayout = tla::MakeLayout<ElementV, LayoutV>(coreNum * 2 * chunkSize * PING_PONG_STAGES, vHeadDim);
+        auto kcatLayout = tla::MakeLayout<ElementKV, LayoutK>(kHeadDim, 2 * chunkSize);
+        auto hworkLayout = tla::MakeLayout<ElementHWork, LayoutH>(coreNum * kHeadDim * PING_PONG_STAGES, vHeadDim);
+
+        if (useInitialState) {
+            AscendC::LocalTensor<ElementInitialState> stateUbTensorPing = resource.ubBuf.template GetBufferByByte<ElementInitialState>(0);
+            AscendC::LocalTensor<ElementInitialState> stateUbTensorPong = resource.ubBuf.template GetBufferByByte<ElementInitialState>(96 * 1024);
+            AscendC::LocalTensor<ElementH> hUbTensorPing = resource.ubBuf.template GetBufferByByte<ElementH>(64 * 1024);
+            AscendC::LocalTensor<ElementH> hUbTensorPong = resource.ubBuf.template GetBufferByByte<ElementH>(160 * 1024);
+            uint32_t totalChunks = isVariedLen ? cubeBlockScheduler.totalChunks : ((seqlen + chunkSize - 1) / chunkSize);
+            uint32_t stateBlockSize = kHeadDim * vHeadDim;
+            uint32_t pingpongFlag = 1;
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+            for (uint32_t shapeBatchIdx = 0; shapeBatchIdx < shapeBatch; shapeBatchIdx++) {
+                for (uint32_t vHeadIdx = 0; vHeadIdx < vNumHead; vHeadIdx++) {
+                    for (uint32_t tokenBatchIdx = 0; tokenBatchIdx < cubeBlockScheduler.tokenBatch; tokenBatchIdx++) {
+                        uint32_t batchIdx = isVariedLen ? tokenBatchIdx : shapeBatchIdx;
+                        uint32_t chunkOffset = isVariedLen ? gmNumChunks.GetValue(tokenBatchIdx) : 0;
+                        uint32_t initialStateOffset = (batchIdx * vNumHead + vHeadIdx) * stateBlockSize;
+                        uint32_t hOffset = (shapeBatchIdx * vNumHead * totalChunks + vHeadIdx * totalChunks + chunkOffset) * stateBlockSize;
+                        AscendC::LocalTensor<ElementInitialState> stateUbTensor = pingpongFlag ? stateUbTensorPing : stateUbTensorPong;
+                        AscendC::LocalTensor<ElementH> hUbTensor = pingpongFlag ? hUbTensorPing : hUbTensorPong;
+                        auto event_id = pingpongFlag ? EVENT_ID1 : EVENT_ID0;
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
+                        // Scalar exact copy: the vector Cast+DataCopy path shifted the state by one
+                        // element on 310P (32-byte padding workspace), so copy element-wise.
+                        for (uint32_t off = 0; off < stateBlockSize; ++off) {
+                            gmH.SetValue(hOffset + off,
+                                         static_cast<ElementH>(gmInitialState.GetValue(initialStateOffset + off)));
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
+                        pingpongFlag = 1 - pingpongFlag;
+                    }
+                }
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+        }
+
+        while (cubeBlockScheduler.isRunning) {
+            cubeBlockScheduler.InitTask();
+            Rwkv7FwdHOffsets& stage1Offsets = cubeBlockScheduler.GetStage1Offsets();
+
+            // CUBE1: v_work = w @ h[i]
+            if (cubeBlockScheduler.NeedProcessStage1()) {
+                auto tensorW = tla::MakeTensor(gmW[stage1Offsets.wOffset], wLayout, Catlass::Arch::PositionGM{});
+                auto tensorH = tla::MakeTensor(gmH[stage1Offsets.hSrcOffset], hLayout, Catlass::Arch::PositionGM{});
+                auto tensorV = tla::MakeTensor(gmVWorkspace[stage1Offsets.vWorkOffset], vLayout, Catlass::Arch::PositionGM{});
+                GemmCoord cube1Shape{stage1Offsets.blockTokens, vHeadDim, kHeadDim};
+                auto tensorBlockW = GetTile(tensorW, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
+                auto tensorBlockH = GetTile(tensorH, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
+                auto tensorBlockV = GetTile(tensorV, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
+                blockMmadWH.preSetFlags();
+                blockMmadWH(tensorBlockW, tensorBlockH, tensorBlockV, cube1Shape);
+                blockMmadWH.finalWaitFlags();
+            }
+
+            // VEC1: v_new epilogue
+            if (cubeBlockScheduler.NeedProcessStage1()) {
+                epilogueRwkv7FwdHVnew(
+                    gmV[stage1Offsets.vNewOffset], gmVUpdateWorkspace[stage1Offsets.vWorkOffset * 2],
+                    gmG[stage1Offsets.gOffset], gmU[stage1Offsets.uvOffset], gmVWorkspace[stage1Offsets.vWorkOffset],
+                    stage1Offsets.blockTokens, kHeadDim, vHeadDim, cubeBlockScheduler.cube1Done
+                );
+            }
+
+            if (cubeBlockScheduler.iterId > 1) {
+                Rwkv7FwdHOffsets& stage2Offsets = cubeBlockScheduler.GetStage2Offsets();
+
+                // CUBE2: h_work = k.T @ v_update
+                // BlockMmadTla has no outer M loop; m must be split when kHeadDim > L1_TILE_M.
+                if (cubeBlockScheduler.NeedProcessStage2()) {
+                    blockMmadKV.preSetFlags();
+                    // kcat = [kk' | kv] (2n rows) lives inside u right after [u_wy | vdec]
+                    auto tensorK = tla::MakeTensor(
+                        gmU[stage2Offsets.uvOffset + static_cast<uint64_t>(2) * chunkSize * vHeadDim],
+                        kcatLayout, Catlass::Arch::PositionGM{});
+                    auto tensorVwork = tla::MakeTensor(gmVUpdateWorkspace[stage2Offsets.vWorkOffset * 2], vworkLayout, Catlass::Arch::PositionGM{});
+                    auto tensorHwork = tla::MakeTensor(gmHWorkspace[stage2Offsets.hWorkOffset], hworkLayout, Catlass::Arch::PositionGM{});
+                    constexpr uint32_t L1_TILE_M_C2 = tla::get<0>(L1TileShapeTla{});
+                    uint32_t mLoopC2 = (kHeadDim + L1_TILE_M_C2 - 1) / L1_TILE_M_C2;
+                    for (uint32_t mIdx = 0; mIdx < mLoopC2; ++mIdx) {
+                        uint32_t mOff = mIdx * L1_TILE_M_C2;
+                        uint32_t mTail = kHeadDim - mOff;
+                        uint32_t mActual = (mTail < L1_TILE_M_C2) ? mTail : L1_TILE_M_C2;
+                        GemmCoord cube2Shape{mActual, vHeadDim, 2 * stage2Offsets.blockTokens};
+                        auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(mOff, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.k()));
+                        auto tensorBlockVwork = GetTile(tensorVwork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.k(), cube2Shape.n()));
+                        auto tensorBlockHwork = GetTile(tensorHwork, tla::MakeCoord(mOff, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.n()));
+                        blockMmadKV(tensorBlockK, tensorBlockVwork, tensorBlockHwork, cube2Shape);
+                    }
+                }
+
+
+                if (cubeBlockScheduler.NeedProcessStage2()) {
+                    blockMmadKV.finalWaitFlags();
+                }
+
+                // VEC2: h update epilogue
+                if (cubeBlockScheduler.NeedProcessStage2()) {
+                    EpilogueRwkv7FwdHUpdate epilogueRwkv7FwdHUpdate(resource);
+                    epilogueRwkv7FwdHUpdate(
+                        gmH[stage2Offsets.hDstOffset], gmFinalState[stage2Offsets.finalStateOffset],
+                        gmG[stage2Offsets.gOffset], gmGk[stage2Offsets.gkOffset], gmH[stage2Offsets.hSrcOffset],
+                        gmHWorkspace[stage2Offsets.hWorkOffset], gmHWorkspace2[stage2Offsets.hWork2Offset],
+                        stage2Offsets.blockTokens, kHeadDim, vHeadDim, cubeBlockScheduler.cube2Done,
+                        (stage2Offsets.isFinalState && storeFinalState)
+                    );
+                }
+            }
+        }
+    }
+
+    __aicore__ inline void ProcessSplitCore() {
+
+        if ASCEND_IS_AIC {
+            uint32_t coreIdx = AscendC::GetBlockIdx();
+            uint32_t coreNum = AscendC::GetBlockNum();
+
+            BlockMmadWH blockMmadWH(resource);
+            BlockMmadKV blockMmadKV(resource);
+
+            auto wLayout = tla::MakeLayout<ElementW, LayoutW>(shapeBatch * kNumHead * cubeBlockScheduler.totalTokens, kHeadDim);
+            auto hLayout = tla::MakeLayout<ElementH, LayoutH>(shapeBatch * vNumHead * cubeBlockScheduler.totalChunks * kHeadDim, vHeadDim);
+            auto vLayout = tla::MakeLayout<ElementVWork, LayoutV>(coreNum * chunkSize * PING_PONG_STAGES, vHeadDim);
+
+            auto kLayout = tla::MakeLayout<ElementK, LayoutK>(kHeadDim, shapeBatch * kNumHead * cubeBlockScheduler.totalTokens);
+            auto vworkLayout = tla::MakeLayout<ElementV, LayoutV>(coreNum * chunkSize * PING_PONG_STAGES, vHeadDim);
+            auto hworkLayout = tla::MakeLayout<ElementHWork, LayoutH>(coreNum * kHeadDim * PING_PONG_STAGES, vHeadDim);
+
+            while (cubeBlockScheduler.isRunning) {
+                cubeBlockScheduler.InitTask();
+                // step 1: v_work = w @ h[i]
+                Rwkv7FwdHOffsets& cube1Offsets = cubeBlockScheduler.GetStage1Offsets();
+                Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done);
+                if (cubeBlockScheduler.NeedProcessStage1()) {
+                    int64_t cube1OffsetW = cube1Offsets.wOffset;
+                    int64_t cube1OffsetH = cube1Offsets.hSrcOffset;
+                    int64_t cube1OffsetVwork = cube1Offsets.vWorkOffset;
+                    auto tensorW = tla::MakeTensor(gmW[cube1OffsetW], wLayout, Catlass::Arch::PositionGM{});
+                    auto tensorH = tla::MakeTensor(gmH[cube1OffsetH], hLayout, Catlass::Arch::PositionGM{});
+                    auto tensorV = tla::MakeTensor(gmVWorkspace[cube1OffsetVwork], vLayout, Catlass::Arch::PositionGM{});
+                    GemmCoord cube1Shape {cube1Offsets.blockTokens, vHeadDim, kHeadDim};
+                    auto tensorBlockW = GetTile(tensorW, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
+                    auto tensorBlockH = GetTile(tensorH, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
+                    auto tensorBlockV = GetTile(tensorV, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
+                    blockMmadWH.preSetFlags();
+                    blockMmadWH(tensorBlockW, tensorBlockH, tensorBlockV, cube1Shape);
+                    blockMmadWH.finalWaitFlags();
+                }
+                Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube1Done);
+
+                if (cubeBlockScheduler.iterId > 1) {
+                    Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done);
+                    Rwkv7FwdHOffsets& cube2Offsets = cubeBlockScheduler.GetStage2Offsets();
+                    if (cubeBlockScheduler.NeedProcessStage2()) {
+                        // step 3: h[i+1] = k.T @ v_work
+                        // BlockMmadTla has no outer M loop; m must be split when kHeadDim > L1_TILE_M.
+                        int64_t cube2OffsetK = cube2Offsets.wkOffset;
+                        int64_t cube2OffsetVwork = cube2Offsets.vWorkOffset;
+                        int64_t cube2OffsetH = cube2Offsets.hWorkOffset;
+                        auto tensorK = tla::MakeTensor(gmK[cube2OffsetK], kLayout, Catlass::Arch::PositionGM{});
+                        auto tensorVwork = tla::MakeTensor(gmVUpdateWorkspace[cube2OffsetVwork], vworkLayout, Catlass::Arch::PositionGM{});
+                        auto tensorHwork = tla::MakeTensor(gmHWorkspace[cube2OffsetH], hworkLayout, Catlass::Arch::PositionGM{});
+                        constexpr uint32_t L1_TILE_M_C2 = tla::get<0>(L1TileShapeTla{});
+                        uint32_t mLoopC2 = (kHeadDim + L1_TILE_M_C2 - 1) / L1_TILE_M_C2;
+                        for (uint32_t mIdx = 0; mIdx < mLoopC2; ++mIdx) {
+                            uint32_t mOff = mIdx * L1_TILE_M_C2;
+                            uint32_t mTail = kHeadDim - mOff;
+                            uint32_t mActual = (mTail < L1_TILE_M_C2) ? mTail : L1_TILE_M_C2;
+                            GemmCoord cube2Shape{mActual, vHeadDim, cube2Offsets.blockTokens};
+                            auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(mOff, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.k()));
+                            auto tensorBlockVwork = GetTile(tensorVwork, tla::MakeCoord(0, 0), tla::MakeShape(cube2Shape.k(), cube2Shape.n()));
+                            auto tensorBlockHwork = GetTile(tensorHwork, tla::MakeCoord(mOff, 0), tla::MakeShape(cube2Shape.m(), cube2Shape.n()));
+                            blockMmadKV.preSetFlags();
+                            blockMmadKV(tensorBlockK, tensorBlockVwork, tensorBlockHwork, cube2Shape);
+                            blockMmadKV.finalWaitFlags();
+                        }
+                    }
+                    Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(cubeBlockScheduler.cube2Done);
+                }
+            }
+            Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec2Done);
+
+        }
+
+        if ASCEND_IS_AIV {
+            uint32_t coreIdx = AscendC::GetBlockIdx();
+            uint32_t coreNum = AscendC::GetBlockNum();
+            uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
+            uint32_t subBlockNum = AscendC::GetSubBlockNum();
+
+            EpilogueRwkv7FwdHVnew epilogueRwkv7FwdHVnew(resource);
+
+            if (useInitialState) {
+                AscendC::LocalTensor<ElementInitialState> stateUbTensorPing = resource.ubBuf.template GetBufferByByte<ElementInitialState>(0);
+                AscendC::LocalTensor<ElementInitialState> stateUbTensorPong = resource.ubBuf.template GetBufferByByte<ElementInitialState>(96 * 1024);
+                AscendC::LocalTensor<ElementH> hUbTensorPing = resource.ubBuf.template GetBufferByByte<ElementH>(64 * 1024);
+                AscendC::LocalTensor<ElementH> hUbTensorPong = resource.ubBuf.template GetBufferByByte<ElementH>(160 * 1024);
+                uint32_t totalChunks = isVariedLen ? vecBlockScheduler.totalChunks : ((seqlen + chunkSize - 1) / chunkSize);
+                uint32_t stateBlockSize = kHeadDim * vHeadDim;
+                uint32_t pingpongFlag = 1;
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+                AscendC::DataCopyParams repeatParams = {static_cast<uint16_t>(kHeadDim), static_cast<uint16_t>(vHeadDim * sizeof(ElementInitialState) / 32), 
+                    static_cast<uint16_t>((initalStateStride0 - vHeadDim)* sizeof(ElementInitialState) / 32), static_cast<uint16_t>(0)};
+                for (uint32_t shapeBatchIdx = 0; shapeBatchIdx < shapeBatch; shapeBatchIdx++) {
+                    for (uint32_t vHeadIdx = 0; vHeadIdx < vNumHead; vHeadIdx++) {
+                        for (uint32_t tokenBatchIdx = 0; tokenBatchIdx < vecBlockScheduler.tokenBatch; tokenBatchIdx++) {
+                            uint32_t batchIdx = isVariedLen ? tokenBatchIdx : shapeBatchIdx;
+                            uint32_t chunkOffset = isVariedLen ? gmNumChunks.GetValue(tokenBatchIdx) : 0;
+                            uint32_t initialStateSrcOffset = (batchIdx * vNumHead + vHeadIdx) * kHeadDim * initalStateStride0;
+                            uint32_t hOffset = (shapeBatchIdx * vNumHead * totalChunks + vHeadIdx * totalChunks + chunkOffset) * stateBlockSize;
+                            AscendC::LocalTensor<ElementInitialState> stateUbTensor = pingpongFlag ? stateUbTensorPing : stateUbTensorPong;
+                            AscendC::LocalTensor<ElementH> hUbTensor = pingpongFlag ? hUbTensorPing : hUbTensorPong;
+                            auto event_id = pingpongFlag ? EVENT_ID1 : EVENT_ID0;
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
+                            // Scalar exact copy: the vector Cast+DataCopy path shifted the state by one
+                        // element on 310P (32-byte padding workspace), so copy element-wise.
+                        for (uint32_t off = 0; off < stateBlockSize; ++off) {
+                            gmH.SetValue(hOffset + off,
+                                         static_cast<ElementH>(gmInitialState.GetValue(initialStateSrcOffset + off)));
+                        }
+                            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event_id);
+                            pingpongFlag = 1 - pingpongFlag;
+                        }
+
+                    }
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+            }
+
+            Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec2Done);
+            Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec2Done);
+            while (vecBlockScheduler.isRunning) {
+                vecBlockScheduler.InitTask();
+                // step 2:
+                Rwkv7FwdHOffsets& vec1Offsets = vecBlockScheduler.GetStage1Offsets();
+                // gmV = gmU - gmVWorkspace
+                // g_buf = gmG[-1] - gmG
+                // g_buf = exp(g_buf)
+                // gmVWorkspace = g_buf * gmV
+                if (vecBlockScheduler.NeedProcessStage1()) {
+                    epilogueRwkv7FwdHVnew(
+                        gmV[vec1Offsets.vNewOffset], gmVUpdateWorkspace[vec1Offsets.vWorkOffset * 2],
+                        gmG[vec1Offsets.gOffset], gmU[vec1Offsets.uvOffset], gmVWorkspace[vec1Offsets.vWorkOffset],
+                        vec1Offsets.blockTokens, kHeadDim, vHeadDim, vecBlockScheduler.cube1Done
+                    );
+                } else {
+                    Arch::CrossCoreWaitFlag(vecBlockScheduler.cube1Done);
+                }
+                Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec1Done);
+
+                if (vecBlockScheduler.iterId > 1) {
+                    Rwkv7FwdHOffsets& vec2Offsets = vecBlockScheduler.GetStage2Offsets();
+                    if (vecBlockScheduler.NeedProcessStage2()) {
+                        // step 4:  h[i+1] += h_work if i < num_chunks - 1 else None
+                        EpilogueRwkv7FwdHUpdate epilogueRwkv7FwdHUpdate(resource);
+                        epilogueRwkv7FwdHUpdate(
+                            gmH[vec2Offsets.hDstOffset], gmFinalState[vec2Offsets.finalStateOffset],
+                            gmG[vec2Offsets.gOffset], gmGk[vec2Offsets.gkOffset],
+                            gmH[vec2Offsets.hSrcOffset],
+                            gmHWorkspace[vec2Offsets.hWorkOffset], gmHWorkspace2[vec2Offsets.hWork2Offset],
+                            vec2Offsets.blockTokens, kHeadDim, vHeadDim, vecBlockScheduler.cube2Done,
+                            (vec2Offsets.isFinalState && storeFinalState)
+                        );
+                    } else {
+                        Arch::CrossCoreWaitFlag(vecBlockScheduler.cube2Done);
+                    }
+                    Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vecBlockScheduler.vec2Done);
+                }
+            }
+
+        }
+    }
+
+};
+
+}
