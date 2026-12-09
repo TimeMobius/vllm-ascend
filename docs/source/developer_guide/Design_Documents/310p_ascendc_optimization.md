@@ -1629,3 +1629,29 @@ decode（同一服务内 3 次重复稳定 ±0.2%）：C1 48.0–48.2、C4 141.5
 = 45 个 tiny GEMM launch）+ compose 的 device 时间。方向不是「新算子」，而是**把 tiny GEMM 合批**
 （例如 A/B 共用 `f_ai`、P/Q 共用 `f_pi`，把右操作数拼成 `[K,2n]` → 4 个 `_mm` 变 2 个），以及 WY 的
 fp32 大张量 pass 削减。预估 scan 43 → 30 ms 是可达区间。
+
+## `[PV]` 实测定归属（2026-12-09）：scan 段占 80%，其中 40 ms 是 torch 侧 WY
+
+T=3440、`CSCAP=[1,4,8,16]`、**每层均值**（`flush()` 里 `total/count`）：
+
+| 段 | 改前 | 改后(P3) | 占 prefill |
+|---|---|---|---|
+| project | 5.88 ms | 5.43 ms | 11% |
+| **scan (chunked)** | **43.35 ms** | 43.30 ms | **80%** |
+| finalize | 4.68 ms | 4.77 ms | 9% |
+| 合计 | 53.90 ms | 53.55 ms | 1.72 s / 32 层 |
+
+**这推翻了此前「45 ms/层在非 recurrent」的判断**：那个数是把 chunked scan 的 **host enqueue 21 ms
+误当成 device 时间**倒推出来的，而 scan 的 device 时间是它的 2 倍。真相是：
+
+- 非 recurrent（project + finalize）= **10.6 ms/层**，天花板很小（P3 只拿到 8%，实测 −0.45 ms/层）；
+- **scan = 43.35 ms/层（80%）**，其中 **kernel 本体只 ~3.5 ms** ⇒ **~40 ms 是 torch 侧 WY
+  （15 个 batched `_mm` = 45 个 tiny GEMM launch）+ compose 的 device 时间**。
+
+P3 实测：TTFT 3440 2.139 → 2.118 s（−1%），变换逐位精确（fp16/fp32 `maxdiff=0.0`）。
+decode 因跨窗口对照（C1 +1.3%、C4/C8 −4%/−10%）**不能判定** P3 的影响，需同窗口 A/B。
+
+**下一步（按新归属重排）**：目标从 project 换成 scan 的 43.35 ms ——
+① tiny GEMM 合批（A/B 共用 `f_ai`、P/Q 共用 `f_pi`，右操作数拼 `[K,2n]`，4 个 `_mm` → 2 个）；
+② rhs/solve 合批（三折 + 3 次乘法共用一次 `[.,n,2n]` matmul）；③ WY 的 fp32 大张量 pass 削减。
+预估 scan **−8…12 ms/层** → TTFT 3440 ≈ 1.85–1.95 s。
