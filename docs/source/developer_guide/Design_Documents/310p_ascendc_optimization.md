@@ -1083,3 +1083,21 @@ cube-scan-kernel 占用 4 卡时不要并行起服务。
 附带纠正一个容易用错的锚点：`batched_varlen_scan` 在小 `max-num-batched-tokens` 下测得 861 ms/层，
 但生产配置（`BATCH=8192`）下 reference 的 TTFT 是 8.4 s ≈ **262 ms/层**；两者差 3.3x，
 正好印证了前面「reference 对 BATCH 极敏感」的观察。目标核算必须用生产口径。
+
+### chunked torch 路径的第一个真实数字（2026-12-09）
+
+chunk=16 + hi/lo，T=1700、H=40（单卡全头），NPU 实测：
+
+| 项 | 数值 |
+|---|---|
+| 首次 call（JIT，约 24 个新 shape） | 81.9 s |
+| 第 2/3/4 次 | 351 / 352 / 345 ms |
+| 精度（对 reference） | out_err 3.26e-6、state_err 1.45e-6 ✅ |
+
+对照：生产 ascendc 标量 kernel 约 **122 ms/层**（T=1700、H=40 口径）。
+**结论：chunk=16 的纯 torch chunked 比标量 kernel 慢约 3 倍**，原因是 **launch 数量**
+（107 个 chunk × 每 chunk ~10 个 op），不是算法或精度问题。
+
+推理：chunk=64 可把 chunk 数降到 27（少 4 倍），理论 ~90 ms/层（H=40）、40–60 ms（H=10）；
+代价是 chunk=64 的 hi/lo 会 fp16 溢出（e^{38}），需要用**列块参考点**（每个 16×16 块对
+用列块末尾的 L 作参考，左右因子都 ≤1）来避免。这一改动是当前窗口的主线。
