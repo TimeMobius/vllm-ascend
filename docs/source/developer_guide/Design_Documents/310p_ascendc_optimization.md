@@ -1549,3 +1549,34 @@ launch 优化；若仍要动 WY，收益上限约 42 ms/层里的一小块。
 
 回滚开关（无需改代码）：`VLLM_ASCEND_RWKV7_CHUNKED_COMPOSE_FUSED=0`（退回三次 matmul）、
 `..._COMPOSE_HI_LO=1`（compose 也走三折）。
+
+## 非 recurrent 部分的优化清单（2026-12-09，待执行）
+
+**先纠正一个口径**：之前「45 ms/层在非 recurrent」里的 scan 21 ms 是 **host enqueue**（DEBUG 计时），
+不是 device 时间；必须先跑 `VLLM_ASCEND_RWKV7_PREFILL_PROFILE=1`（`6c7da8110`）拿 `[PV]` 的三段 device 时间再定归属。
+
+静态预算（T=3400, hidden=2560, value=640；全尺寸 `[T,2560]` fp16 = 17 MB）：每层非 recurrent ≈ **41–48 个 kernel**，
+成本由**全尺寸 pass 的字节数**主导（每次 0.7–1.4 ms），而不是 launch 数。
+
+| 段 | 构成 | 估算 |
+|---|---|---|
+| token_shift | 融合版 1 op；**fallback**：`hs[:-1]-hs[1:]` + 2 次全尺寸 `index_select`/`index_copy_` + cast ≈ 7 kernel | 2–4 ms |
+| projection | 6×`addcmul` + 3 linear + 4 LoRA×2 matmul + 3–4 sigmoid + `lerp` + **5×`.to(float32)`** + kk 路径（9 小 op） | 25–30 ms |
+| finalize | `g_norm` + correction + `*g` + cast + `o_proj` + TP all-reduce | 4–6 ms |
+
+**根因级发现**：`serve.sh` 的 `OPERATOR_OVERRIDES` 把 `mix6`/`kk_pre`/`epilogue` 钉成 `reference`
+（早期为正确性做的保守选择），导致 Triton 融合 cmix 未启用，6×addcmul 与 4×LoRA 全是 eager 逐 op。
+成本排行：① 5 次 fp32 cast（260 MB/层）② 6 次 `addcmul`（210 MB）③ 11 个 matmul 各读 17 MB ④ shift 的 2 次全尺寸 index ⑤ finalize all-reduce。
+
+优化优先级（P1–P6 ≈ **−13…20 ms/层** → 端到端 66.7 → ~53 ms/层 → TTFT 3400 ≈ 1.7–1.75 s，领先 Qwen 14–16%）：
+
+| P | 改动 | 预期/层 | 风险 |
+|---|---|---|---|
+| P0 | 跑一次 `[PV]` 定归属 | — | 无 |
+| P1 | 删 r/w/k/a/v 的 5 次 `.to(float32)` | −5…7 ms | 低 |
+| P2 | token_shift fallback 改预分配 sub + 小边界修正 | −2…3 ms | 低 |
+| P3 | 6×`addcmul` → 1 次（`[6,2560]` 堆叠 + stride 切片） | −2…3 ms | 中 |
+| P4 | kk 路径就地/fp16 化 | −1…2 ms | 低 |
+| P5 | finalize 合并 pass + 检查 all-reduce 可重叠 | −2…3 ms | 中 |
+| P6 | 全尺寸 buffer 跨层复用 | −1…2 ms | 低 |
+| P7 | **AscendC fused `mix6`+`kk_pre`**（结构性，唯一能到「45 → 20」） | −15…20 ms | 高（1–2 窗口） |
