@@ -1038,3 +1038,32 @@ worker 全挂但端口仍 UP、请求全 500。因此除「捕获尺寸 ≤4」�
 
 即 torch 回退路径在小 batch 下会慢 4 倍，而 ascendc 基本不受影响 ——
 这条差异说明「批 token 数」与「回退路径」的交互值得继续挖，也会影响我们后续的调度参数选择。
+
+## Decode 侧优化：可执行实验清单（2026-12-09 制定，待跑）
+
+现状（TP=4、adaptive vsplit、`[1,4,16,64]`、16K/8192/0.7）：decode C1 **47.7–47.9**、
+C8 **198.9–207.0** tok/s；对照 Qwen3.6-35B-A3B TP=4 的 C1 54.1、C8 283.7 → 差 **13% / 40%**。
+C1 差得少、C8 差得多，瓶颈更可能在**每步固定开销 / 多流并行 / kernel 数**，而不是单步算力。
+
+**E0 基线固化**（每个实验前跑一次，记录 C1/C4/C8/C16 与首启成功率）
+
+```bash
+NPUS=0,1,2,3 TP=4 PORT=8109 MAXLEN=16384 SEQS=64 BATCH=8192 UTIL=0.7 \
+GRAPH=FULL_AND_PIECEWISE MRV2=1 VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0 \
+CSCAP='[1,4,16,64]' RECUR=ascendc EXTRA_ARGS="--no-enable-prefix-caching" \
+bash /root/xk-home/serve.sh
+```
+
+| # | 实验 | 变量 | 指标 | 预期 / 判据 |
+|---|---|---|---|---|
+| E1 | capture 档数 | `CSCAP='[1,4,16]'` vs `[1,4,16,64]` | 5 连首启成功率、C4/C8/C16、抓图耗时 | C4/C8 应不变（多出的 64 桶只影响 >16 并发）；3 档 event 余量更大、首启更稳；若 C16 掉到 eager 则不可取 |
+| E2 | 抓图 warmup 次数 | `cudagraph_num_of_warmups` 0/1/2 | 首启成功率、抓图时间、C1 p50/p99 | warmup 越多越慢但可能更稳；若 0 也稳，省一次全模型前向 |
+| E3 | 并发上限 | `SEQS` 8/16/32/64 | C8/C16 吞吐、KV+state 内存、首启时间 | >16 后吞吐平台化；64 对 event/内存压力最大 |
+| E4 | 批 token 上限 | `BATCH` 2048/4096/8192 | 1700 字符 TTFT（ascendc）、C8 | 已知 reference 对 BATCH 极敏感（34.6 s @2048 vs 8.4 s @8192），ascendc 仅 6.21 s @2048 vs 5.80 s @8192 → 影响小，主要省调度开销 |
+| E5 | 每步 kernel 数 | 统计并合并 gather/scatter/scan 边界拷贝 | 每步 op 数、C1 | 若每步 >500 个 kernel，合并到一半可显著改善 C1；重点看 `gather_ssm_states`、state scatter、token-shift 与每层两次 HCCL 的邻接融合 |
+| E6 | 每步时间构成 | `torch.npu.Event(enable_timing=True)` 分段（embedding / rwkv block / ffn / sampler / HCCL）或 msprof op summary | 每段 ms（C1、C8 各 50 步均值） | 区分「launch bound（kernel 数）」还是「memory bound（带宽）」 |
+| E7 | 与 Qwen 对照 | 同法抓 Qwen 的每步 op 数与时间构成 | 差距归因 | 判断 40% 的 C8 差距来自 kernel 数、HCCL 次数还是 batch 调度 |
+
+约束：所有实验走同一干净启动流程（杀进程树 → `npu-smi` 确认为空 → 等 25–30 s →
+启动/运行期不 rsync 安装包），每轮记录 plog 是否再出 `207007`/`EE1016`；
+cube-scan-kernel 占用 4 卡时不要并行起服务。
