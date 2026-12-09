@@ -518,6 +518,23 @@ def _rwkv7_recurrent_scan_varlen(
     final_states: list[torch.Tensor] = []
     num_sequences = query_start_loc.numel() - 1
 
+    # Chunked prefill scan (WY transform): replaces the per-token loop / scalar
+    # recurrent kernel for long prompts. Env-gated so the default is unchanged.
+    if (
+        os.environ.get("VLLM_ASCEND_RWKV7_CHUNKED_PREFILL", "0") == "1"
+        and r.device.type == "npu"
+        and r.numel() > 0
+        and int(r.shape[0]) > 64
+    ):
+        chunked_bounds = _varlen_seq_bounds(query_start_loc, seq_bounds_cpu, int(r.shape[0]))
+        if chunked_bounds is not None:
+            from vllm_ascend.models.rwkv7_chunked_prefill import chunked_varlen_scan
+
+            chunk_out, chunk_state = chunked_varlen_scan(
+                r, w, k, v, kk, a, chunked_bounds, initial_state=initial_state
+            )
+            return chunk_out, chunk_state
+
     # AscendC backend (must precede the single-sequence fast path, otherwise a
     # lone long prompt never reaches the custom operator). One launch per
     # sequence; the kernel maps batch*head blocks onto the AI cores.
