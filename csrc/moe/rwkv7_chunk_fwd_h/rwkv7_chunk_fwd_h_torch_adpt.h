@@ -41,6 +41,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_rwkv7_chunk_fwd_h(
     TORCH_CHECK(kdim == 64, "head dim must be 64, got ", kdim, ".");
     TORCH_CHECK(u.size(0) == batch && u.size(1) == heads && u.size(2) == 4 * seq,
                 "u must be [B, H, 4T, V] with the per-chunk [u_wy|vdec|kk'|kv] packing.");
+    // The value epilogue always reads g, and the state update always reads the
+    // per-channel decay from gk, so neither may be elided even though the op
+    // declares both inputs optional.
+    TORCH_CHECK(g.has_value() && g->defined(),
+                "`g` is required (pass zeros): the v_new epilogue reads it per chunk.");
+    TORCH_CHECK(gk.has_value() && gk->defined(),
+                "`gk` is required: the state update scales by the per-channel exp(gk[last, :]).");
+    TORCH_CHECK(g->dim() == 3 && g->size(0) == batch && g->size(1) == heads && g->size(2) == seq,
+                "`g` must be [B, H, T].");
+    TORCH_CHECK(gk->dim() == 4 && gk->size(0) == batch && gk->size(1) == heads &&
+                gk->size(2) == seq && gk->size(3) == kdim,
+                "`gk` must be [B, H, T, K].");
+    TORCH_CHECK(g->scalar_type() == at::ScalarType::Float &&
+                gk->scalar_type() == at::ScalarType::Float,
+                "`g` and `gk` must be float32.");
     const int64_t chunks = (seq + chunk_size - 1) / chunk_size;
     auto h = at::zeros({batch, heads, chunks, kdim, kdim}, k.options());
     auto v_new = at::zeros({batch, heads, seq, kdim}, k.options());
