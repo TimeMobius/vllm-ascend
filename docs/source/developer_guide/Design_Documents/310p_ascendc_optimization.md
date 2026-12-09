@@ -1683,3 +1683,33 @@ decode 因跨窗口对照（C1 +1.3%、C4/C8 −4%/−10%）**不能判定** P3 
 剩余 scan 预算：39.47 ms 里 kernel 本体 ~3.5 ms，其余 ~36 ms 仍是 torch 侧 WY 的 fp32 大张量 pass
 （8 个 `[nseq*nt,H,16,64]` fp32 中间量）与 solve 的 18 个 GEMM launch。下一步收益点：
 把 WY 操作数在 fp16 下计算（`_mm` 内部本来就会量化到 fp16，可省一半字节）+ 合并 `rhs`/`ln` 的消费端。
+
+# 交付口径最终数值（2026-12-10，最后优化窗口）
+
+配置（交付口径）：`CSCAP=[1,4,8,16] SEQS=32 BATCH=8192 UTIL=0.7 GRAPH=FULL_AND_PIECEWISE MRV2=1
+RECUR=ascendc VLLM_ASCEND_RWKV7_CHUNKED_PREFILL=1`，无 prefix cache。启动耗时 **4m38s**，
+`207007` / `no event resource` **0 次**。
+
+| 指标 | 数值（3 次） | Qwen3.6-35B-A3B | 对比 |
+|---|---|---|---|
+| TTFT 1707 tok | **1.232 / 1.248 / 1.281 s** | 1.65 s | **领先 24%** |
+| TTFT 3407 tok | **1.996 / 1.999 / 1.996 s** | 2.03 s | **领先 1.8%** |
+| TTFT 3440 tok | 1.870 / 1.876 s | — | — |
+| decode C1 | **48.26 tok/s**（20.7 ms/step） | 54.1（18.48） | −10.8%（+12% per-step） |
+| decode C4 | **142.84 tok/s**（28.0 ms/step） | 163.6（24.45） | −12.7% |
+| decode C8 | **258.47 tok/s**（30.95 ms/step） | 283.7（28.20） | −8.9% |
+| 质量三条 | `1+1=2` / `北京是中国的首都。` / MoE 一句（正确） | — | 一致 |
+
+`[PV]`（T=3440，每层均值）：project **5.40** / **scan 38.53** / finalize **4.77** / 合计 **48.70 ms**
+（本窗口起点 43.35 / 53.90 → **scan −11%**）。
+
+本窗口的 scan 三项改动与结论：
+1. **A/B 共用 `f_ai`、P/Q 共用 `f_pi`**（右操作数拼 `[K,2n]`，4 个 `_mm` → 2 个）——逐位精确；
+2. **去掉 padding 拷贝**（单序列且长度已是 chunk 整数倍时 `_chunk_pad` 退化为 view+cast）——逐位精确；
+3. **跳过 kernel 路径上的死代码**（`l5`/`ln`/`ln5`/`bdt5`/`kdt5` 只服务 torch loop，其中两个是转置拷贝）——逐位精确。
+4. **负结果**：把 WY 的 8 个操作数 pass 改 fp16（`_mm` 内部本就量化到 fp16）**没有收益**
+   （scan 39.47 → 40.01，且引入 ~5e-4 误差），已回退。原因：310P 上这些 pass 的成本在固定开销而非字节。
+
+**收官结论**：prefill 两档均领先（1700 −24%、3400 −1.8%）；decode 三项落后 9–13%，
+根因是**每个 decode step 的固定 kernel 数**（projection 只占 prefill 11%，不是主因），
+下一步需要 `msprof` 定位每步的 kernel 清单（Ascend 二进制 trace，torch profiler 不可用）。

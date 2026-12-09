@@ -253,7 +253,7 @@ def chunked_varlen_scan(
     sol = _solve_lower_blocks(mat_m, rhs, solve_block)
     w_wy, u_wy = sol[..., :key_dim], sol[..., key_dim:]
 
-    ln = torch.exp(l_b[:, :, -1, :])
+    kernel_path = use_kernel and _kernel_ready(r, num_seq, n, key_dim)
     v_dec = torch.exp(l_b[:, :, -1:, :] - l_b)
     b_dec, k_dec = v_dec * b_b, v_dec * k_b
 
@@ -264,10 +264,16 @@ def chunked_varlen_scan(
     u5 = _chunk_major(u_wy.view(num_seq, nt, num_heads, n, value_dim))
     r5 = _chunk_major(r_b.view(num_seq, nt, num_heads, n, key_dim))
     v5 = _chunk_major(v_b.view(num_seq, nt, num_heads, n, value_dim))
-    l5 = _chunk_major(l_b.view(num_seq, nt, num_heads, n, key_dim))
-    ln5 = ln.view(num_seq, nt, num_heads, key_dim).permute(1, 0, 2, 3).contiguous()
-    bdt5 = _chunk_major(b_dec.view(num_seq, nt, num_heads, n, key_dim)).transpose(-1, -2).contiguous()
-    kdt5 = _chunk_major(k_dec.view(num_seq, nt, num_heads, n, key_dim)).transpose(-1, -2).contiguous()
+    # l5 / ln / ln5 / bdt5 / kdt5 only feed the torch state loop; on the kernel
+    # path they are dead weight (two of them are transposed copies).
+    if kernel_path:
+        l5 = ln5 = bdt5 = kdt5 = None
+    else:
+        ln = torch.exp(l_b[:, :, -1, :])
+        l5 = _chunk_major(l_b.view(num_seq, nt, num_heads, n, key_dim))
+        ln5 = ln.view(num_seq, nt, num_heads, key_dim).permute(1, 0, 2, 3).contiguous()
+        bdt5 = _chunk_major(b_dec.view(num_seq, nt, num_heads, n, key_dim)).transpose(-1, -2).contiguous()
+        kdt5 = _chunk_major(k_dec.view(num_seq, nt, num_heads, n, key_dim)).transpose(-1, -2).contiguous()
 
     state = torch.zeros((num_seq, num_heads, key_dim, value_dim), device=dev, dtype=torch.float32)
     if initial_state is not None:
@@ -282,7 +288,7 @@ def chunked_varlen_scan(
     sa_list = []
     oi_list = []
     kernel_out = None
-    if use_kernel and _kernel_ready(r, num_seq, n, key_dim):
+    if kernel_path:
         kernel_out = _kernel_chunk_scan(
             w5, u5, v5, b_dec, k_dec, l_b, s0_k,
             n, num_heads, key_dim, value_dim, dev,
