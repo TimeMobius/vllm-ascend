@@ -69,3 +69,39 @@ The operator can be exercised directly through its aclnn API with `ctypes`:
 
 A worked example lives in `/tmp/xk_chunk/aclnn_harness.py` and
 `/tmp/xk_chunk/validate_kernel.py` (not part of the repo).
+
+## Pitfalls found while bringing the kernel up (310P)
+
+These two cost the most time; both are generic to any 310P kernel that packs
+several tensors into one input or casts fp32->fp16 on the way to GM.
+
+### 1. Multi-segment packing changes the per-head stride
+
+The RWKV7 scan needs six token-major tensors but only four are free after
+mapping onto the GDN op's eight slots.  The v-decay and the v write key are
+packed into `u` along the **token axis**: `u = [u_wy | vdec | kv]`, i.e. 3T rows
+per (b, head).  The scheduler's `uvOffset` was written for a T-row layout:
+
+    uvOffset = (b * HV + h) * T * V + t * V          # wrong after packing
+
+so every head > 0 read another head's data.  The fix is to make the per-head
+stride explicit (3T) and to address the extra segments as
+`uvOffset + T*V` / `uvOffset + 2*T*V`.  Lesson: after any `cat` along a
+dimension that appears in a GM offset formula, re-derive every offset from the
+packed shape - the kernel's tensor layouts and the host tiling must agree.
+
+### 2. `Cast` + `DataCopy` of the initial state shifted the state by one element
+
+Copying the fp32 initial state into the fp16 `h` output produced
+`h_flat[i] == S0_flat[i-1]` (a one-element shift, first values left at zero),
+which made the first chunk's `sa` wrong by 38% even though the magnitudes
+matched.  The vector `Cast(stateUb, hUb) + DataCopy(gmH, hUb)` path is the
+suspect (CANN 9.2.1 prints "require processing for 32 padding size, with memory
+allocation" on 310P).  Copying element-wise in scalar code is exact:
+
+    for (off < K*V) gmH.SetValue(hOffset + off, (half)gmInitialState.GetValue(initialStateOffset + off));
+
+If a vector copy is needed for performance, use `DataCopyPad` with explicit
+32-byte-aligned lengths instead of relying on implicit padding.  The same rule
+applies to the fp32->fp16 cast of the state before the cube GEMMs: verify the
+fp16 copy against the fp32 source element-wise.
