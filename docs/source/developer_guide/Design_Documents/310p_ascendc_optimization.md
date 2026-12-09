@@ -1399,3 +1399,30 @@ chunked prefill 上线后，团队 probe 在 3400 档复测时**引擎整体崩�
 `tokenOffset` / `cu_seqlens` / `u` 的 4T 交错长度 可能越界；次怀疑为新 shape 的 TBE JIT 子进程崩溃。
 验证计划：T=3433（非整除）vs T=3440（=215×16，整除）各跑一次 aclnn 直调；
 若 3440 正常 → workaround「T 向上补齐到 16 的倍数」立即可用。
+
+### 运维陷阱：主仓库的算子包会被覆盖（2026-12-09）
+
+`csrc/build_aclnn.sh` 的 310P `CUSTOM_OPS_ARRAY` 在主仓库里**不包含**两个 RWKV7 算子
+（`rwkv7_alt_recurrent`、`rwkv7_chunk_fwd_h`）。因此在**主仓库**里跑一次 `build_aclnn.sh`
+就会把 `_cann_ops_custom` 覆盖成「5 个标准 op」的版本，表现为：
+
+> 服务能启动、`/health` 正常，**第一个 prefill 请求**才死于
+> `aclnnRwkv7ChunkFwdH not in libopapi.so`（极像「端口活但请求挂住」）。
+
+**正确做法**：算子只在 `/mnt/data/Codes/vllm-ascend-k310`（kernel worktree）里构建，构建后
+rsync 到运行时的主仓库：
+
+```bash
+rsync -a --delete /mnt/data/Codes/vllm-ascend-k310/vllm_ascend/_cann_ops_custom/ \
+                     /mnt/data/Codes/vllm-ascend/vllm_ascend/_cann_ops_custom/
+# 校验：两个算子各有 4 个符号
+nm -D /mnt/data/Codes/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/op_api/lib/libcust_opapi.so \
+  | grep -c -E "aclnnRwkv7ChunkFwdH|aclnnRWKV7AltRecurrent"   # 期望 8（各 4）
+```
+
+### chunked 路径的 event 预算更紧
+
+chunked + TP=4 + **4 档 capture** 时，第一个请求 2.6 s 内 EngineDead，日志回到
+`rtsNotifyGetExportKey ... no event resource` / `HcclAllGather`（即 207007 家族）。
+chunked 比纯 ascendc 多占 HCCL/图资源，**4 档不再安全**；交付配置应退到 **3 档 `[1,4,16]`**
+（不稳定则退 2 档 `[1,16]`，代价是 C4 从 ~150 掉到 ~103）。
