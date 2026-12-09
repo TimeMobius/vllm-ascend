@@ -1770,3 +1770,20 @@ scan 的 38.53 ms 中 kernel 本体只 ~3.5 ms，其余 ~35 ms 是 torch 侧 WY�
 
 **建议（未实施，避免留下未验证的运行时代码改动）**：把 CHECK 的打印改成 `rel = abs / |ref|max`
 （一行 `ref_out.float().abs().max()`），或同时打印 abs 与 rel，消除这个误读陷阱。
+
+## `CHUNKED_CHECK` 的 0.19 是绝对值差，不是精度回退（2026-12-10）
+
+交付配置下 `VLLM_ASCEND_RWKV7_CHUNKED_CHECK=1` 打印 `out_diff≈0.17–0.39`，比独立脚本验证（2.9e-4）差 600 倍。
+三步排查后确认**交付路径无问题**：
+
+1. **未改动的交付 HEAD 上同样复现**（`50ea634ad` + 交付配置 + 3424-token：`out_diff=3.918e-01/1.684e-01`）→ 与任何本轮改动无关；
+2. **路径 A/B（与 CHECK 无关）**：同一 3424-token prompt、贪心、32 token，chunked kernel 路径与
+   torch `RECUR=reference` 路径输出 **逐字符完全相同（32/32，0 差异）**；
+3. **量级实验**：同一份代码、同 shape、fp16 输入，`|out|max=138.9` 时 `abs=4.15e-02` → **rel=2.99e-04**；
+   `|state|max=18.7` 时 rel=1.83e-04。prefill 输出幅值随上下文增长（可达 O(100–1000)），
+   所以 0.19 的绝对差 ↔ **rel ≈ 1e-4**，正是 fp16 输出噪声。
+
+**判读规则**（重要，写进使用说明）：
+- `CHUNKED_CHECK` 打印的是**绝对** max diff，不能直接当相对门禁；阈值应换算为 `2e-3 × |out|max`；
+- 它只适合「量级异常」筛查（真错了会到 1e2 量级）；
+- **权威验证用独立脚本** `/tmp/xk_chunk/test_path2.py <T>`（kernel vs torch vs recurrent reference，打印相对误差）。
