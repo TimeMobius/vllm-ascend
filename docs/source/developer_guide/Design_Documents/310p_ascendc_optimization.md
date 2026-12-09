@@ -1270,3 +1270,115 @@ v_new[0,0,0,:6] = [0,0,0,0,1.646,0.1436]   ref=[-0.778,-0.759,1.301,-0.600,1.508
 可在预算内先拿到端到端收益。
 
 速度锚点（不变）：**0.61–1.31 ms/层**（T=512, H=10, chunk=16），约 100x 于标量 122 ms/层。
+
+# Chunked prefill 上线：TTFT 1.385 s / 4.34×（2026-12-09）
+
+cube kernel 收尾：末状态与输出侧的两个错误修掉后，chunked prefill 首次在真实模型上跑通并与
+生产标量路径对比。**1707 token 的 TTFT 从 6.01 s 降到 1.385 s（4.34×），首次低于 Qwen3.6-35B-A3B
+的 1.63 s。**
+
+配置与基线完全一致：TP=4、port 8110、maxlen 16384、SEQS 64、BATCH 8192、UTIL 0.7、
+`GRAPH=FULL_AND_PIECEWISE`、`MRV2=1`、`VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0`、
+`CSCAP=[1,4,16,64]`、`--no-enable-prefix-caching`、`RECUR=ascendc`；
+额外只加一个门控 `VLLM_ASCEND_RWKV7_CHUNKED_PREFILL=1`。每个 shape 双 warmup 后测 3 次。
+
+## 两个 bug 的根因
+
+### Bug A：`v_new` 写到了 4 倍的 token 偏移（末状态之后的最后一个错值 bug）
+
+VEC1（v_new epilogue）拿到的是 `gmV[stage1Offsets.uvOffset]`，而 `uvOffset` 是 **u 的 4T 交错打包**
+偏移（`(…+chunkIdx*chunkSize)*4*vHeadDim`）；`v_new` 是普通的 `[B,H,T,V]`。于是第 c 个 chunk 的
+16×64 `sa` 块落在 `4*c*1024` 元素处。
+
+判据（H=1、T=64，4 个 chunk，无歧义）：整个 `v_new` buffer 只有 **1024 个非零元素（下标 0…1023）**，
+与参考 chunk 0 吻合到 4.17e-04，chunk 1–3 **完全没被写过**（`rel` 恰好等于 1.0）。T=512/H=10 时
+只有 c≡0 (mod 4) 的 chunk 有数据，其余精确为 1.0 —— 这是 4 倍步长的指纹，而不是 workspace 越界
+或 UB 覆盖（零输入下 `u` 全零，UB 路径只会得到 0）。
+
+修法：scheduler 新增 `Rwkv7FwdHOffsets::vNewOffset = (shapeBatchIdx*vNumHead*totalTokens +
+vHeadIdx*totalTokens + tokenOffset + chunkIdx*chunkSize)*vHeadDim`，unified / split 两条
+process 路径的 `gmV[…]` 都改用它。**out_err 3.72e-01 → 6.96e-04**，32 个 chunk 的 `sa` 全部 ≤ 9.5e-04。
+
+### Bug B：逐通道 decay 在 kernel 里不可表示（设计层面的修正）
+
+用真实 `w`（`w = -0.1·U`）复测，从 chunk 1 起全错（out 1.37、state 1.77，**h 也错**）。原因是
+kernel 的状态更新照搬 GDN：`h_dst = exp(g[last])·h_src + h_work`，即**标量**逐 token decay；
+RWKV7 需要 `diag(exp(L_last[k]))`（逐 K 通道）。同时 `vdec` 把 decay 加在 V 侧，也无法表示
+`exp(L_last-L_i)·b_i / ·k_i`。
+
+修法（两侧一起）：
+
+* torch 侧（`rwkv7_chunked_prefill`）：`u` 改打 `[u_wy ; v ; d*kk' ; d*k]`，`d_i =
+  exp(L_last - L_i)` 逐通道（恒 ≤1，无 fp16 溢出），`g = 0`、`gk = L`（chunk 内 cumsum）。
+  **decay 骑到 key 上**，V 侧系数恰为 1，与参考的 `bdtᵀ·sa + kdtᵀ·v` 逐项等价；
+* kernel 侧：新增 `gkOffset` / `gmGk`，update epilogue 把 `Muls(calc, calc, exp(g[last]))` 换成
+  按 K 行乘 `exp(gk[last, :])`；两条 process 路径都传入 `gmGk`。
+
+同一个用例：1.37 / 1.77 → **2.8e-04 / 3.6e-04**。
+
+## 数值验证（对 `rwkv7_recurrent_reference`，输出为 fp16）
+
+| case (T, H, w) | h[0] | h worst chunk | sa worst chunk | fs | out | state |
+|---|---|---|---|---|---|---|
+| 512, 10, 0 | 3.53e-4 | 1.09e-3 | 9.54e-4 | 9.24e-4 | 6.96e-4 | 9.24e-4 |
+| 512, 10, −0.1·U | 2.63e-4 | 6.90e-4 | 6.01e-4 | 3.55e-4 | 2.79e-4 | 3.55e-4 |
+| 512, 10, −0.5·U | 2.63e-4 | 8.39e-4 | 7.96e-4 | 4.41e-4 | 2.18e-4 | 4.41e-4 |
+| **1712, 10, −0.1·U** | 2.91e-4 | 6.72e-4 | 7.30e-4 | 3.97e-4 | 3.36e-4 | 3.97e-4 |
+| 1712, 10, −0.5·U | 2.91e-4 | 9.10e-4 | 7.97e-4 | 4.20e-4 | 3.04e-4 | 4.20e-4 |
+
+2e-3 阈值下**每个 case 都是 0 个坏 chunk**（fp16 输出本身的量化底噪是 3–5e-4）。
+接线后（`chunked_varlen_scan(use_kernel=True)` vs `use_kernel=False`）T=1712：
+kernel 路径 vs torch 路径 **2.31e-4 out / 2.42e-4 state**；vs reference 4.38e-4 / 5.51e-4。
+
+## 端到端 TTFT
+
+| shape | 3 次实测 (s) | 中位数 | 基线 | 加速 |
+|---|---|---|---|---|
+| 1707 tok | 1.396 / 1.385 / 1.375 | **1.385** | 6.01 s @1700 | **4.34×** |
+| 3407 tok | 2.369 / 2.371 / 2.351 | **2.369** | — | — |
+
+非流式 `max_tokens=1` 交叉验证：1.336 s / 2.317 s（一致，说明就是 prefill 时间）。
+三条质量（两轮一致）：`1+1=2`；`北京是中国的首都。`；`MoE是一种模型架构，通过在训练时动态
+选择参与计算的少量专家模块来提高效率。`
+
+单层成本（T=1712、H=10、单 rank）：kernel 本体 **3.52 ms**（T=512 时 1.92 ms），
+整条 chunked 路径 **36.2 ms/层**（≈ kernel 3.5 + torch 侧 WY/solve/output 约 33 ms，后两者为
+按 launch 数推算的估值）。端到端 1.385 s / 32 层 ≈ 43 ms/层，其余是模型本身的非 recurrent 部分。
+
+## 部署检查清单（k310 编译后必踩）
+
+1. 在 `/mnt/data/Codes/vllm-ascend-k310` 里 `bash csrc/build_aclnn.sh $(pwd) ascend310p3`；
+2. **必须再把 `vllm_ascend/_cann_ops_custom` rsync 到运行树**
+   （`/mnt/data/Codes/vllm-ascend/vllm_ascend/_cann_ops_custom`）。运行时的
+   `vllm_ascend` 解析到主仓库那一份，不同步就会在**第一个 prefill 请求**上死于
+   `RuntimeError: aclnnRwkv7ChunkFwdH or aclnnRwkv7ChunkFwdHGetWorkspaceSize not in libopapi.so`，
+   而服务启动、健康检查都正常，看起来像端口活但请求挂住；
+3. 构建/rsync 期间不要起服务；重启前按规矩杀整棵进程树、`npu-smi` 确认无进程后等 25–30 s；
+4. `gk` 现在是**必需输入**（`[B,H,T,K]` fp32 的 chunk 内 cumsum），adapter 已加
+   `TORCH_CHECK`；`g` 也必须给（传 0，VEC1 仍会读它）。
+
+## 下一步性能路线：1.39 s → 0.6–0.8 s（按收益/风险排序，尚未实现）
+
+当前 36 ms/层里约 33 ms 在 torch 侧，且几乎全是 **launch 数**问题（NT=107 时每层约
+15 个 batched `_mm`，每个 3 次 matmul launch，加上 30 来个 elementwise/reshape，单次
+launch 在这点尺寸下约 0.3 ms）：
+
+1. **输出侧合成合并成一次 matmul（低风险，约 −4…6 ms/层）**。现在 `o = rL·h + P·sa + Q·v` 是
+   3 个 `_mm`（9 次 launch）。把 `[rL | P | Q]`（n×(2n+K)）与 `[h ; sa ; v]`（(2n+K)×V）拼成
+   **一个** batched matmul，9 → 3 次 launch；`cat` 可以预分配复用。
+2. **hi/lo 只在状态项开（低风险，约 −3…4 ms/层）**。`_mm` 默认三折（hi·hi+hi·lo+lo·hi）。
+   输出侧只是「一次性点积」，fp16 单折的误差被后续 fp32 累加摊薄，可只在那里关掉 hi/lo
+   （新增一个 compose 专用开关，别动 `u_wy`/solve 那条状态路径）；WY 里的 `A/B` 仍要三折。
+3. **WY 里的重复 exp 与掩码（低风险，约 −2 ms/层）**。`bC*exp(ref−L)` 与 `kC*exp(ref−L)` 现在
+   各算一遍 `exp`、`P/Q` 同理（`exp(ref_o−L)` 两次）；缓存成一份。`strict`/`le` 掩码每层重建，
+   可按 shape 缓存。`torch.cat` + `-Bm·v` 改成写进预分配的 `rhs`。
+4. **把 WY/solve 做成一个 AscendC 算子（主线，约 −20 ms/层 → 目标 5–8 ms/层）**。也就是 FLA 的
+   `chunk_scaled_dot_kkt` + `solve_tril` + `recompute_w_u`：16×16 单位下三角逆用已验证的
+   零幂倍加恒等式 `(I−A)(I+A²)(I+A⁴)(I+A⁸)`（torch 侧同款数学可直接搬），列块参考点保证
+   `exp` 有界。这是真正把 TTFT 打到 0.6–0.8 s 的一步（32×(8+7) ≈ 0.5 s）。
+5. **去掉每层的 permute/contiguous 与临时分配（中风险，约 −1…2 ms/层）**。`_chunk_major` /
+   `_seq_major` 对 8 个 `[T,H,64]` 张量做 copy（T=1712 时每层约 8×2.2 MB），可让模型侧直接
+   产出 chunk-major 布局，或按 shape 预分配 scratch。
+6. **回归护栏**：任何一条改动都用 `VLLM_ASCEND_RWKV7_CHUNKED_CHECK=1` 在真实 prefill 上比
+   一遍 kernel 路径 vs torch 路径，误差门槛 2e-3；速度用
+   `/root/xk-home/ttft310.py 8110 1700 3400`（双 warmup + 3 次）复现上面两张表。
