@@ -25,7 +25,7 @@ namespace RWKV7AltRecurrent {
 using namespace AscendC;
 
 constexpr int64_t kHeadDim = 64;
-constexpr int64_t kStateRows = 32;
+constexpr int64_t kStateRows = 16;
 constexpr int64_t kStateBlocks = kHeadDim / kStateRows;
 
 // exp(x) for x <= 0 without any device vector function: reduce by 256, evaluate a
@@ -84,15 +84,19 @@ public:
 
     __aicore__ inline void Process()
     {
-        const uint64_t taskUnits = static_cast<uint64_t>(batch_) * static_cast<uint64_t>(numHeads_);
+        // One block handles one (batch, head, value-block) triple. Splitting the
+        // value dimension across blocks keeps every AI core busy when the head
+        // count per rank is smaller than the core count (TP=4 leaves 10 heads).
+        const uint64_t taskUnits = static_cast<uint64_t>(batch_) * static_cast<uint64_t>(numHeads_) *
+                                   static_cast<uint64_t>(kStateBlocks);
         if (blockIdx_ >= taskUnits) {
             return;
         }
-        const uint64_t batchIdx = blockIdx_ / numHeads_;
-        const uint64_t headIdx = blockIdx_ % numHeads_;
-        for (int64_t vBlock = 0; vBlock < kStateBlocks; ++vBlock) {
-            ProcessStateBlock(batchIdx, headIdx, vBlock);
-        }
+        const int64_t vBlock = static_cast<int64_t>(blockIdx_ % static_cast<uint64_t>(kStateBlocks));
+        const uint64_t taskIdx = blockIdx_ / static_cast<uint64_t>(kStateBlocks);
+        const uint64_t batchIdx = taskIdx / numHeads_;
+        const uint64_t headIdx = taskIdx % numHeads_;
+        ProcessStateBlock(batchIdx, headIdx, vBlock);
     }
 
 private:

@@ -209,8 +209,12 @@ void RWKV7AltRecurrentTiling::FillTilingShapeData(const gert::Shape& rShape)
 
 void RWKV7AltRecurrentTiling::UpdateDynamicBlockDimByTaskUnits()
 {
-    uint64_t taskUnits =
-        static_cast<uint64_t>(tilingData_.batch) * static_cast<uint64_t>(tilingData_.numHeads);
+    // The kernel launches one block per (batch, head, value-block); the value
+    // dimension is split into kStateRows(=16)-row blocks so a rank with fewer
+    // heads than AI cores still fills them (TP=4 -> 10 heads, 4 value blocks).
+    constexpr uint64_t STATE_VALUE_BLOCKS = 4;
+    uint64_t taskUnits = static_cast<uint64_t>(tilingData_.batch) *
+                         static_cast<uint64_t>(tilingData_.numHeads) * STATE_VALUE_BLOCKS;
     if (taskUnits == 0) {
         taskUnits = 1;
     }
