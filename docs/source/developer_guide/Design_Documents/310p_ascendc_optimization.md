@@ -876,8 +876,10 @@ Qwen 侧同样工作量走 cube（fp16 matmul，数十 TFLOPS），所以 1.6 s 
 2. 其余 60 ms/层的算子也要压到 ~20 ms（重点查逐 token 的 Python 循环与 device 同步）。
 
 另：`VLLM_ASCEND_RWKV7_ASCENDC_DEBUG=1` 曾在每层后 `torch.npu.synchronize()`，把 32 层流水串行化，
-使 TTFT 从 5.8 s 变成 6.4 s；已移除（`aed2dd189`）。此前观察到的「0.8 s」经复核是重复 prompt 的
-prefix-cache/口径假象，非真实快路径。
+使 TTFT 从 5.8 s 变成 6.4 s；已移除（`aed2dd189`）。此前观察到的「0.8 s」曾怀疑是重复 prompt 的
+prefix-cache 命中，但实测同一 prompt 连打 3 次为 6.27 / 6.26 / 6.26 s（`cached_tokens=None`，
+`--no-enable-prefix-caching` 生效），否定了这一解释；该异常仍未定位，怀疑那一轮 worker 没有真正走到
+AscendC 分支（与本文的 event 资源异常同源），复现时应同时记录输出内容与 `usage`，不能只看时延。
 
 ## 310P 上的「驱动 event 资源」是一条共同的暗线（2026-12-09）
 
@@ -894,3 +896,68 @@ HCCL 惰性建链、异步调度重叠共同争抢，超了就出现下面两种
 - HCCL 建链要**提前到抓图之前预热**（先跑一次真实前向把所有 rank 的链路建好），避免请求时才惰性建链；
 - 必要时用 `--no-async-scheduling` 减少 prefill/decode 步骤重叠带来的并发 event 需求；
 - 出现「端口活但请求永久等待」时，先查 plog 里的 `207007`，不要误判成 kernel 死循环。
+
+## 310P event 资源故障排查手册（2026-12-09 实测）
+
+**症状 A｜启动/抓图阶段失败**
+- vLLM：`Not_Supported(EE1016): Stream end capture failed`，或 `Synchronizing the device failed ... stream is captured`
+- plog：`EventIdAlloc ... halResourceIdAlloc failed, drvRetCode=47` → `GenEventId: Failed to allocate event id`
+
+**症状 B｜运行期挂死（TP=4 + AscendC 首请求挂死的实际形态）**
+- 客户端 600 s 超时，但 `/health` 与端口正常、`npu-smi` 里 `VLLMWorker_TP` 仍在；
+- vLLM 日志每 60 s 打印 `No available shared memory broadcast block found in 60 seconds`；
+- 杀 worker 后报 `Worker proc VllmWorker-N died unexpectedly (exit code: None)`；
+- plog 里四个 rank 在同一毫秒级时刻出现同一条链：
+
+```
+rtsNotifyGetExportKey: ErrCode=207007, desc=[driver error:no event resource]
+HCCL NotifyPoolImpl CreateNotify / AllocIpc -> ret 15
+HCCL AllocAlgResource failed, tag[AllGather_group_name_3 ...]
+HCCL AllocAlgResource failed, algName=[AllGatherSlimRingFor310PExecutor]
+APP NPUQueue.cpp:Enqueue "[PTA]:Inner error happened with CAN_EXIT status ... HcclAllGather"
+APP NPUQueue.cpp:583 "Task queue thread is exit, can't call Enqueue()"
+```
+
+即：HCCL 在**首次 decode graph replay** 时才惰性建链（AllGather transport），此时 event 池已耗尽，
+建链失败（ret=15）→ PTA 任务队列线程 `CAN_EXIT` 退出 → 后续 enqueue 全部失败 → engine 在
+`future.result()` 永久等待。**不是 kernel 死循环**。
+
+**定位命令**
+
+```bash
+ls -t /root/ascend/log/debug/plog/plog-*.log | head -8 | xargs grep -l "no event resource"
+ls -t /root/ascend/log/debug/plog/plog-*.log | head -8 | xargs grep -m2 "207007\|CAN_EXIT"
+npu-smi info | sed -n '/Process id/,$p'
+```
+
+**触发条件（实测）**
+1. 捕获尺寸 >4（每个尺寸 FULL+PIECEWISE 两套图，TP 下 HCCL 图另占事件）；
+2. 设备上有残留：`kill -9` 后 20–30 s 内重启，或上一实例没杀干净；
+3. **覆盖安装算子包（`vllm_ascend/_cann_ops_custom`）期间启动服务**：bench-harness 独立复现，
+   抓图阶段即报 `event resources are insufficient / rtsNotifyGetExportKey 207007 / HcclAllGather`，
+   worker 全挂、端口 UP、请求 500；
+4. 运行期：预填充耗时越长（如旧 10-block kernel 的 8.4 s TTFT），prefill/decode 在异步调度下
+   重叠的窗口越大，首次 replay 惰性建链撞上 event 池耗尽的概率越高。
+
+**处置**
+- 杀整个进程树（API + `VLLMWorker_TP`），`npu-smi` 确认无残留，**等 20–30 s** 再启动；
+- 捕获尺寸 ≤4（`[1,4,16,64]`），TP=2/TP=4 都适用；
+- 不要在服务运行/启动期间 rsync 或重装 `_cann_ops_custom`，构建完成后再起服务；
+- 仍要更小的 event 预算时：`--no-async-scheduling`、捕获尺寸降到 `[1,4]`、或 `PIECEWISE` 单模式。
+
+### Qwen 自检（团队统一工具口径，2026-12-09）
+
+bench-harness 用探针复测 Qwen3.6-35B-A3B TP=4：TTFT 1.65 / 2.03 / 2.88 s、
+decode C1 54.1 / C4 159.1 / C8 285.8 tok/s，与基线偏差 ≤3%，工具可作为基准。
+
+内存分解（4×21.5GB，util 0.92）：权重 9.49 GiB/卡、KV 3.57–3.64 GiB/卡（**347,269 token**，
+32K 请求并发 10.6x）、activation 1.86–2.0 GiB、non-torch 0.63 GiB、graph 0.13 GiB。
+
+### 操作约束（由两次独立复现确认）
+
+xiaoke 在「安装包被覆盖的同时启动」时，抓图阶段报
+`event resources are insufficient / rtsNotifyGetExportKey 207007 / HcclAllGather`，
+worker 全挂但端口仍 UP、请求全 500。因此除「捕获尺寸 ≤4」外还有两条硬约束：
+
+1. **构建 / rsync 安装包期间不要启动或运行服务**；
+2. **杀掉实例后等 20–30 秒**让驱动回收 event/流资源再启动；失败后不要连续重试。
