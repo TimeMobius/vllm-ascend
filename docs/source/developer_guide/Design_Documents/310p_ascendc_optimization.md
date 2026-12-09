@@ -1124,3 +1124,22 @@ chunk=16 + hi/lo，T=1700、H=40（单卡全头），NPU 实测：
 
 `bash build.sh --opkernel --soc=ascend310p --ops=rwkv7_chunk_fwd_h` → **KEXIT=0**（约 4 分钟）。
 下一步：完整包构建 → ctypes 直调 aclnn 做两级数值验证（先比 torch chunked，再比 reference）。
+
+### cube kernel 里程碑 2：速度达标，数值修复中（2026-12-09）
+
+完整包构建 `FULLBUILD_EXIT=0`，且 **aclnn 可用 ctypes 直调**（不必重建 torch 扩展）。
+kernel 实测（T=512, H=10, chunk=16，32 个 chunk）：**稳态 1.16–1.31 ms/层**，
+对比标量 122 ms/层 → **约 100 倍**；T=1700 预计 ~4 ms/层。**cube 路线的速度提前达标。**
+
+第一版数值不对（err≈3.3），根因已定位：`u` 沿 T 轴拼 3 段（`u_wy | vdec | kv`）后每个 head
+行数变 3T，而 kernel 的 `uvOffset` 仍按 T 算 per-head stride → head>0 全错位。
+修复：scheduler `uvOffset` 改 3T 步长 + 各段显式加 `T*V` / `2T*V` 偏移。
+
+**ctypes 调 aclnn 的两个环境坑**（后续复用）：
+1. `aclCreateTensor` / `aclCreateIntArray` 在 **`libnnopbase.so`**，不在 `libascendcl`；
+2. stream 句柄要传 `int.from_bytes(torch.npu.current_stream()._as_parameter_, "little")`。
+
+**推论（重要）**：扫描从 122 ms/层降到 ~4 ms 后，端到端 TTFT 的瓶颈会立刻转移到
+「非 recurrent 部分」（当前约 68 ms/层：投影 + finalize + token shift）。
+若那部分不优化，TTFT 仍会停在 32×(4+68) ≈ 2.3 s，达不到 Qwen 的 1.63 s。
+因此下一个主攻方向是**三段 profiling + 非 recurrent 算子优化**。
