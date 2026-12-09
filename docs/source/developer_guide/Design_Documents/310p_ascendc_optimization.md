@@ -1010,3 +1010,31 @@ worker 全挂但端口仍 UP、请求全 500。因此除「捕获尺寸 ≤4」�
 1. **图只影响 decode**（C1 2.45 → 47.67，19.5x）；prefill 段完全不受影响（`PREFILL_CUDAGRAPH=0`）；
 2. **档数越少越稳，但中并发 decode 越差**：4 档 C4=152.8 vs 2 档 C4=103.5（batch=4 被补到 16 的图里跑）；
 3. 所以「稳定」与「中并发吞吐」是取舍，下一步要测 **3 档 `[1,4,16]`** 是否能兼顾。
+
+### 稳定性与等价性（tp4-hang-fixer，2026-12-09）
+
+**1) 4 档 capture 的稳定性取决于启动流程，而不是档数本身**
+
+| 场景 | 结果 |
+|---|---|
+| 干净启动（杀进程树 → npu-smi 确认空 → 等 25–30 s → UP 后先打 4 并发短请求预热） | **7/7 全 PASS**，长请求 6.25–6.30 s，无 207007 |
+| 有残留 / 并发构建安装时启动（bench-harness 两次） | 首个请求即 `event resources are insufficient`，worker 全挂 |
+| `--no-async-scheduling` + 4 档 | 3/3 PASS → **async scheduling 不是触发因素** |
+
+结论：4 档 `[1,4,16,64]` 可用（性能更好），但 event 余量小，必须走严格启动流程；
+要 100% 首启成功率则退到 2–3 档 `[1,4,16]`。
+
+**2) ascendc prefill 与 reference 逐字符等价**：同配置下 3 个 prompt（45 / 57 / 1741 token）
+输出**完全一致**，AscendC 路径可作为生产路径。
+
+**3) reference 路径对 `max-num-batched-tokens` 极敏感**（重要线索）：
+同一台机器、TP=4：
+
+| 配置 | 1741-token prefill |
+|---|---|
+| `MAXLEN=4096, BATCH=2048, UTIL=0.5`（reference） | **34.59 s** |
+| `MAXLEN=16384, BATCH=8192, UTIL=0.7`（reference） | 8.4 s |
+| `MAXLEN=4096, BATCH=2048, UTIL=0.5`（ascendc） | 6.21 s |
+
+即 torch 回退路径在小 batch 下会慢 4 倍，而 ascendc 基本不受影响 ——
+这条差异说明「批 token 数」与「回退路径」的交互值得继续挖，也会影响我们后续的调度参数选择。
