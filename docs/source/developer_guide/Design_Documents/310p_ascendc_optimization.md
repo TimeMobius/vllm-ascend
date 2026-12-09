@@ -1475,3 +1475,34 @@ chunked + TP=4 + **4 档 capture** 时，第一个请求 2.6 s 内 EngineDead，
 `rtsNotifyGetExportKey ... no event resource` / `HcclAllGather`（即 207007 家族）。
 chunked 比纯 ascendc 多占 HCCL/图资源，**4 档不再安全**；交付配置应退到 **3 档 `[1,4,16]`**
 （不稳定则退 2 档 `[1,16]`，代价是 C4 从 ~150 掉到 ~103）。
+
+### 结论修正：23:25 的崩溃是 event 耗尽，不是 partial chunk（2026-12-09）
+
+用**干净窗口 + 精确 token 数**（`/tokenize` 把 prompt 卡到目标，`usage.prompt_tokens` 校验）在 **2 档 `[1,16]`** 下对照：
+
+| 请求 | reps | 结果 |
+|---|---|---|
+| T=3433（非 16 倍数） | 3 | 2.316 / 2.318 / 2.323 s，engine 存活 |
+| T=3440（=215×16） | 3 | 2.253 / 2.257 / 2.262 s，engine 存活 |
+
+整轮 `207007` / `no event resource` **0 条**、ERROR 0 条、worker 死亡 0 次
+⇒ **23:25 那次崩溃是「4 档 capture + chunked」的 event 耗尽变体**，不是 partial chunk，也不是 JIT。
+
+### partial chunk：存在，但模型路径打不到（仍建议加固）
+
+wrapper 在进 kernel 前已把每条序列补齐到 `nt*16`，`blockTokens` 恒为 16 →
+**T=3433 与 T=3440 在 kernel 眼里是同一个 shape**（都按 3440 跑）。
+直调（`seq=3433`，`u` 按 `4T=13732` 行，最后一块 9 token）：**不崩**（3/3，5.4–5.8 ms），
+但 kernel 实际读 `4*ceil(T/16)*16 = 13760` 行 → **越读 28 行 u**，pad token 的 k/v 进 CUBE2 的 2n 行缩并
+→ **末状态被越界数据静默污染**。
+
+- **workaround（已在做，无需改 kernel）**：wrapper 内部补齐到 16 的倍数即可交付；
+- 加固二选一：kernel 钳住最后一块的 u 读取（推荐，直调也正确），或 adapter 加 `TORCH_CHECK(seq % chunk == 0)`。
+
+### 可交付配置确认
+
+`CSCAP=[1,4,16]`（3 档）+ chunked + TP=4：6 次长 prefill（3433×3 / 3440×3，2.26–2.34 s）+ 3 条 decode/质量，
+**0 条 207007、0 ERROR、0 worker 死亡**。`[1,4,16,64]` 不可用（C64 拿不到 event）。
+
+**符号校验口径修正**：每个 aclnn 算子只有 2 个符号（`aclnnXxx` + `aclnnXxxGetWorkspaceSize`），
+所以校验命令应为 `grep -cE "aclnnRwkv7ChunkFwdH|aclnnRWKV7AltRecurrent"` → **4**（不是每个 4 个）。
