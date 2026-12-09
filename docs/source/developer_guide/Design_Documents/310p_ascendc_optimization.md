@@ -1101,3 +1101,26 @@ chunk=16 + hi/lo，T=1700、H=40（单卡全头），NPU 实测：
 推理：chunk=64 可把 chunk 数降到 27（少 4 倍），理论 ~90 ms/层（H=40）、40–60 ms（H=10）；
 代价是 chunk=64 的 hi/lo 会 fp16 溢出（e^{38}），需要用**列块参考点**（每个 16×16 块对
 用列块末尾的 L 作参考，左右因子都 ≤1）来避免。这一改动是当前窗口的主线。
+
+### cube kernel 里程碑 1：编译通过（2026-12-09）
+
+**接口缓存根因确认**：改了 op def（新增 `kv`/`vdec`）但 `gen/*_param.json` 未重生成 →
+生成的 wrapper 按 13 参数调用、kernel entry 是 15 参数 → `no matching function for call to
+'..._0_tilingkey'`。删 build 目录不解决，因为 param.json 来自 configure 期的 `ops-info.ini`。
+
+**绕过方案（已验证）**：**op def 保持 8 输入不变**，把 RWKV7 的量塞进现有 slot：
+
+| GDN slot | 内容 |
+|---|---|
+| `k` | `kk' = a·kk`（delta 写键） |
+| `gk` | `k`（v 写键） |
+| `w` | `w_wy` |
+| `g` | `L`（chunk 内逐通道 cumsum） |
+| `u` | `[u_wy \| vdec_dec]` 沿 **T 轴拼成 2T 行**（后半段是 `exp(L_n-L)·v`），dim3 仍 V=64 |
+| `inital_state` / `cu_seqlens` / `chunk_indices` | 不变 |
+
+状态扫描：`sa = u_wy - w_wy·h`；`h = e^{g_n}·h + kk'ᵀ·sa_dec + kᵀ·vdec_dec`（CUBE2 双路 GEMM）。
+只需放宽 aclnn L2 的一条 `u.dim(2)==k.dim(2)` 检查。
+
+`bash build.sh --opkernel --soc=ascend310p --ops=rwkv7_chunk_fwd_h` → **KEXIT=0**（约 4 分钟）。
+下一步：完整包构建 → ctypes 直调 aclnn 做两级数值验证（先比 torch chunked，再比 reference）。
