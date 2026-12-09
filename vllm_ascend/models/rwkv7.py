@@ -604,6 +604,49 @@ def _rwkv7_recurrent_scan_varlen(
     final_states: list[torch.Tensor] = []
     num_sequences = query_start_loc.numel() - 1
 
+    # Chunked prefill: the WY transform stays in torch (shared with
+    # ``rwkv7_chunked_prefill``) and the inter-chunk state recursion runs in the
+    # AscendC ``Rwkv7ChunkFwdH`` kernel. Gated by env so the production scalar
+    # path stays untouched by default.
+    if os.environ.get("VLLM_ASCEND_RWKV7_CHUNKED_PREFILL") == "1":
+        ck_bounds = _varlen_seq_bounds(query_start_loc, seq_bounds_cpu, int(r.shape[0]))
+        if ck_bounds is not None:
+            from vllm_ascend.models.rwkv7_chunked_prefill import chunked_varlen_scan
+
+            _ck_t0 = time.perf_counter()
+            ck_out, ck_state = chunked_varlen_scan(
+                r, w, k, v, kk, a, ck_bounds,
+                initial_state=initial_state,
+                use_kernel=True,
+            )
+            if os.environ.get("VLLM_ASCEND_RWKV7_CHUNKED_CHECK") == "1":
+                ref_out, ref_state = chunked_varlen_scan(
+                    r, w, k, v, kk, a, ck_bounds,
+                    initial_state=initial_state,
+                    use_kernel=False,
+                )
+                print(
+                    "[CHUNKED-CHECK] T=%d n=%d out_diff=%.3e state_diff=%.3e"
+                    % (
+                        int(r.shape[0]),
+                        len(ck_bounds) - 1,
+                        (ck_out.float() - ref_out.float()).abs().max().item(),
+                        (ck_state - ref_state).abs().max().item(),
+                    ),
+                    flush=True,
+                )
+            if os.environ.get("VLLM_ASCEND_RWKV7_CHUNKED_DEBUG") == "1":
+                print(
+                    "[CHUNKED] T=%d n=%d host=%.2f ms"
+                    % (
+                        int(r.shape[0]),
+                        len(ck_bounds) - 1,
+                        (time.perf_counter() - _ck_t0) * 1e3,
+                    ),
+                    flush=True,
+                )
+            return ck_out, ck_state
+
     # AscendC backend (must precede the single-sequence fast path, otherwise a
     # lone long prompt never reaches the custom operator). One launch per
     # sequence; the kernel maps batch*head blocks onto the AI cores.
