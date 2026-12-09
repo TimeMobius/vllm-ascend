@@ -1740,3 +1740,33 @@ scan 的 38.53 ms 中 kernel 本体只 ~3.5 ms，其余 ~35 ms 是 torch 侧 WY�
 
 **decode 差距的根因**：不在 projection（只占 prefill 11%），而是**每 step 的固定 kernel 数**；
 下一步需用 CANN `msprof` 解析 TP=4 的 Ascend 二进制 trace（torch profiler 在此不可用）。
+
+# `CHUNKED_CHECK` 的 0.19 是什么：绝对值差，不是错误（2026-12-10）
+
+**现象**：交付配置 + `VLLM_ASCEND_RWKV7_CHUNKED_CHECK=1`，T=3424 的 prefill 打印
+`out_diff=1.867e-01 state_diff=2.538e-02`（另一次 0.39/0.22），看起来比 2e-3 门禁大两个数量级。
+
+**结论：交付路径没有数值问题。** 三条独立证据：
+
+1. **同实例文本 A/B（与 CHECK 无关）**：同一 3424-token prompt、`temperature=0`、`max_tokens=32`，
+   - chunked kernel 路径（`CHUNKED_PREFILL=1` + `RECUR=ascendc`）
+   - torch 参考路径（chunked 关 + `RECUR=reference`）
+   → **输出逐字符完全相同**（32/32），说明两条路径在服务里给出同一分布前沿。
+2. **独立脚本（同一份交付代码、同 shape、fp16 输入）**：kernel vs torch 路径 **rel 2.93e-04**，
+   vs recurrent reference 6.11e-04；torch 路径自身 vs reference 4.54e-04。
+3. **量级验证**：`CHUNKED_CHECK` 打印的是 **`abs().max()` 绝对值差**。同一份代码上实测
+   `|out|max=138.9` 时 `abs=4.15e-02`，即 **rel=2.99e-04**；`|state|max=18.7` 时 rel=1.83e-04。
+   prefill 的输出随上下文长度增长（真实状态可到 O(100–1000)），所以 0.19 的绝对值差对应 **rel ~1e-4**，
+   正好是 fp16 输出噪声。
+
+**CHECK 的适用范围（后来人注意）**：
+- 它打印 **绝对** max diff，**不能直接当相对误差门禁**；判读要除以本次的输出/状态幅值
+  （或按 `2e-3 × |out|max` 换算阈值）。
+- 它跑在服务里、比较「kernel 路径 vs torch 循环参考」，两条实现路径的**输出幅值本身**就可能不同
+  （state 带 fp16 舍入），因此**只适合做“量级异常”筛查**（例如突然变成 1e2 才是真错）。
+- **权威验证仍用独立脚本**：`/tmp/xk_chunk/test_path2.py <T>`（kernel vs torch vs
+  `rwkv7_recurrent_reference`，打印相对误差）。
+- 该现象在**未改动的交付 HEAD（`50ea634ad`）上同样复现**（0.39/0.22），与本轮任何改动无关。
+
+**建议（未实施，避免留下未验证的运行时代码改动）**：把 CHECK 的打印改成 `rel = abs / |ref|max`
+（一行 `ref_out.float().abs().max()`），或同时打印 abs 与 rel，消除这个误读陷阱。
