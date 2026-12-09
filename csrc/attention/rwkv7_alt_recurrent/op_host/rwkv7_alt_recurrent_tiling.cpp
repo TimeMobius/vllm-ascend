@@ -209,23 +209,25 @@ void RWKV7AltRecurrentTiling::FillTilingShapeData(const gert::Shape& rShape)
 
 void RWKV7AltRecurrentTiling::UpdateDynamicBlockDimByTaskUnits()
 {
-    // The kernel launches one block per (batch, head, value-block); the value
-    // dimension is split into kStateRows(=16)-row blocks so a rank with fewer
-    // heads than AI cores still fills them (TP=4 -> 10 heads, 4 value blocks).
-    constexpr uint64_t STATE_VALUE_BLOCKS = 4;
-    uint64_t taskUnits = static_cast<uint64_t>(tilingData_.batch) *
-                         static_cast<uint64_t>(tilingData_.numHeads) * STATE_VALUE_BLOCKS;
-    if (taskUnits == 0) {
-        taskUnits = 1;
-    }
-    // The kernel processes exactly one work unit (one (batch, head) pair) per block,
-    // so the launch grid must cover every task unit. Capping at the hardware core count
-    // silently drops the remaining work units (e.g. batch*heads=64 with aivNum=40 leaves
-    // heads 40..63 unprocessed and produces garbage in the output). Cap by the block-dim
-    // launch limit instead so the runtime can time-slice across cores.
+    const uint64_t headTasks =
+        static_cast<uint64_t>(tilingData_.batch) * static_cast<uint64_t>(tilingData_.numHeads);
+    const uint64_t taskUnits = (headTasks == 0) ? 1 : headTasks;
+    // Pick the value-dimension split that best fills the AI cores: a rank that
+    // only owns a few heads (TP=4 -> 10) leaves most cores idle with one block
+    // per head, while an already-large grid gains nothing and would re-read the
+    // per-token vectors four times. Target ~8 blocks per core, capped at 4.
     constexpr uint64_t MAX_GRID_DIM = 65535;
-    uint64_t selectedCoreNum = taskUnits > MAX_GRID_DIM ? MAX_GRID_DIM : taskUnits;
-    tilingData_.vectorCoreNum = static_cast<uint32_t>(selectedCoreNum);
+    const uint64_t capacity = static_cast<uint64_t>(compileInfo_.aivNum) * 8;
+    uint64_t splits = 1;
+    while (splits < 4 && taskUnits * (splits * 2) <= capacity) {
+        splits *= 2;
+    }
+    uint64_t grid = taskUnits * splits;
+    if (grid > MAX_GRID_DIM) {
+        grid = MAX_GRID_DIM;
+    }
+    tilingData_.vSplits = static_cast<uint32_t>(splits);
+    tilingData_.vectorCoreNum = static_cast<uint32_t>(grid);
 }
 
 ge::graphStatus RWKV7AltRecurrentTiling::RuleCheckShapeDimAndRelation()

@@ -25,8 +25,11 @@ namespace RWKV7AltRecurrent {
 using namespace AscendC;
 
 constexpr int64_t kHeadDim = 64;
-constexpr int64_t kStateRows = 16;
-constexpr int64_t kStateBlocks = kHeadDim / kStateRows;
+// Compile-time bound for the stack-resident state slice. The runtime split
+// factor (vSplits, from tiling) decides how many rows each block owns; 32 keeps
+// the frame at 8 KiB, under the 310P 16000-byte limit.
+constexpr int64_t kMaxStateRows = 32;
+constexpr int64_t kMaxStateSplits = 4;
 
 // exp(x) for x <= 0 without any device vector function: reduce by 256, evaluate a
 // 5th-order Taylor series on the small argument, then square eight times. The
@@ -65,6 +68,7 @@ public:
         numHeads_ = tilingData->numHeads;
         headDim_ = tilingData->headDim;
         hasInitialState_ = (tilingData->hasInitialState == 1);
+        tilingVSplits_ = static_cast<int64_t>(tilingData->vSplits);
     }
 
     __aicore__ inline void Init(const RWKV7AltInitParams& initParams, TPipe* pipe)
@@ -84,30 +88,37 @@ public:
 
     __aicore__ inline void Process()
     {
-        // One block handles one (batch, head, value-block) triple. Splitting the
-        // value dimension across blocks keeps every AI core busy when the head
-        // count per rank is smaller than the core count (TP=4 leaves 10 heads).
-        const uint64_t taskUnits = static_cast<uint64_t>(batch_) * static_cast<uint64_t>(numHeads_) *
-                                   static_cast<uint64_t>(kStateBlocks);
-        if (blockIdx_ >= taskUnits) {
+        // One block handles one (batch, head, row-range) triple. The split factor
+        // comes from tiling: 1 keeps the old shape for many-head launches, 4 fills
+        // the cores when a TP rank only owns a few heads (TP=4 -> 10 heads).
+        const int64_t vSplits = (tilingVSplits_ > 0) ? tilingVSplits_ : 1;
+        const uint64_t tasks = static_cast<uint64_t>(batch_) * static_cast<uint64_t>(numHeads_) *
+                               static_cast<uint64_t>(vSplits);
+        if (blockIdx_ >= tasks) {
             return;
         }
-        const int64_t vBlock = static_cast<int64_t>(blockIdx_ % static_cast<uint64_t>(kStateBlocks));
-        const uint64_t taskIdx = blockIdx_ / static_cast<uint64_t>(kStateBlocks);
+        const uint64_t vBlock = blockIdx_ % static_cast<uint64_t>(vSplits);
+        const uint64_t taskIdx = blockIdx_ / static_cast<uint64_t>(vSplits);
         const uint64_t batchIdx = taskIdx / numHeads_;
         const uint64_t headIdx = taskIdx % numHeads_;
-        ProcessStateBlock(batchIdx, headIdx, vBlock);
+        const int64_t rowsPerBlock = kHeadDim / vSplits;
+        const int64_t vStartBase = static_cast<int64_t>(vBlock) * rowsPerBlock;
+        for (int64_t offset = 0; offset < rowsPerBlock; offset += kMaxStateRows) {
+            const int64_t rows = (rowsPerBlock - offset < kMaxStateRows) ? (rowsPerBlock - offset)
+                                                                        : kMaxStateRows;
+            ProcessStateBlock(batchIdx, headIdx, vStartBase + offset, rows);
+        }
     }
 
 private:
-    __aicore__ inline void ProcessStateBlock(uint64_t batchIdx, uint64_t headIdx, int64_t vBlock)
+    __aicore__ inline void ProcessStateBlock(uint64_t batchIdx, uint64_t headIdx, int64_t vStart,
+                                              int64_t rows)
     {
-        const int64_t vStart = vBlock * kStateRows;
 
         const uint64_t stateBase = ((batchIdx * numHeads_ + headIdx) * kHeadDim) * kHeadDim;
 
-        float stateMatrix[kStateRows][kHeadDim];
-        for (int64_t rowIdx = 0; rowIdx < kStateRows; ++rowIdx) {
+        float stateMatrix[kMaxStateRows][kHeadDim];
+        for (int64_t rowIdx = 0; rowIdx < rows; ++rowIdx) {
             for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
                 if (hasInitialState_) {
                     stateMatrix[rowIdx][kIdx] = static_cast<float>(
@@ -138,7 +149,7 @@ private:
                 rVec[kIdx] = static_cast<float>(rGm_.GetValue(offset));
             }
 
-            for (int64_t rowIdx = 0; rowIdx < kStateRows; ++rowIdx) {
+            for (int64_t rowIdx = 0; rowIdx < rows; ++rowIdx) {
                 const float vVal =
                     static_cast<float>(vGm_.GetValue(base + static_cast<uint64_t>(vStart + rowIdx)));
                 // Four independent accumulators: a single running sum is a 64-long
@@ -176,7 +187,7 @@ private:
             }
         }
 
-        for (int64_t rowIdx = 0; rowIdx < kStateRows; ++rowIdx) {
+        for (int64_t rowIdx = 0; rowIdx < rows; ++rowIdx) {
             for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
                 finalStateGm_.SetValue(
                     stateBase + static_cast<uint64_t>(kIdx) * kHeadDim +
@@ -202,6 +213,7 @@ private:
     uint32_t numHeads_ = 0;
     uint32_t headDim_ = 0;
     uint64_t blockIdx_ = 0;
+    int64_t tilingVSplits_ = 1;
     bool hasInitialState_ = false;
 };
 
