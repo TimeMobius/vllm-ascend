@@ -141,13 +141,18 @@ private:
                 // dependency chain and leaves the scalar pipeline idle, which is
                 // what made the naive loop take ~1.1 s per layer.
                 float sa0 = 0.0f, sa1 = 0.0f, sa2 = 0.0f, sa3 = 0.0f;
-                for (int64_t kIdx = 0; kIdx < kHeadDim; kIdx += 4) {
+                float sa4 = 0.0f, sa5 = 0.0f, sa6 = 0.0f, sa7 = 0.0f;
+                for (int64_t kIdx = 0; kIdx < kHeadDim; kIdx += 8) {
                     sa0 += stateMatrix[rowIdx][kIdx] * negKk[kIdx];
                     sa1 += stateMatrix[rowIdx][kIdx + 1] * negKk[kIdx + 1];
                     sa2 += stateMatrix[rowIdx][kIdx + 2] * negKk[kIdx + 2];
                     sa3 += stateMatrix[rowIdx][kIdx + 3] * negKk[kIdx + 3];
+                    sa4 += stateMatrix[rowIdx][kIdx + 4] * negKk[kIdx + 4];
+                    sa5 += stateMatrix[rowIdx][kIdx + 5] * negKk[kIdx + 5];
+                    sa6 += stateMatrix[rowIdx][kIdx + 6] * negKk[kIdx + 6];
+                    sa7 += stateMatrix[rowIdx][kIdx + 7] * negKk[kIdx + 7];
                 }
-                const float sa = (sa0 + sa1) + (sa2 + sa3);
+                const float sa = ((sa0 + sa1) + (sa2 + sa3)) + ((sa4 + sa5) + (sa6 + sa7));
                 float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
                 for (int64_t kIdx = 0; kIdx < kHeadDim; kIdx += 4) {
                     const float s0 = stateMatrix[rowIdx][kIdx] * expW[kIdx] + kkA[kIdx] * sa + kVec[kIdx] * vVal;
