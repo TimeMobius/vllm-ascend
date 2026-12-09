@@ -192,12 +192,21 @@ def chunked_varlen_scan(
                 out[i, :num_chunks[i]].view(-1, *x.shape[1:])[:length] = x[start:start + length].float()
         return out
 
-    r_p = _chunk_pad(r)
-    w_p = _chunk_pad(w)
-    k_p = _chunk_pad(k)
-    v_p = _chunk_pad(v)
-    kk_p = _chunk_pad(kk)
-    a_p = _chunk_pad(a)
+    # A single sequence whose length is already a multiple of the chunk needs no
+    # zero padding at all: a view plus the dtype cast replaces (zeros + slice
+    # copy) for each of the six inputs (~two full-size passes each saved).
+    if num_seq == 1 and lengths and lengths[0] == nt * n:
+        def _packed(x: torch.Tensor) -> torch.Tensor:
+            return x.float().view(1, nt, n, *x.shape[1:])
+
+        r_p, w_p, k_p, v_p, kk_p, a_p = (_packed(x) for x in (r, w, k, v, kk, a))
+    else:
+        r_p = _chunk_pad(r)
+        w_p = _chunk_pad(w)
+        k_p = _chunk_pad(k)
+        v_p = _chunk_pad(v)
+        kk_p = _chunk_pad(kk)
+        a_p = _chunk_pad(a)
     b_p = kk_p * a_p
 
     def _bh(x: torch.Tensor) -> torch.Tensor:
@@ -225,10 +234,15 @@ def chunked_varlen_scan(
         f_pi = r_b[:, :, p0:p1] * torch.exp(l_b[:, :, p0:p1] - ref_o)
         mask_lt = strict[p0:p1].reshape(1, 1, p1 - p0, n)
         mask_le = le[p0:p1].reshape(1, 1, p1 - p0, n)
-        mat_a[:, :, p0:p1] = _mm(f_ai, (b_b * e_ref).transpose(-1, -2)) * mask_lt
-        mat_b[:, :, p0:p1] = _mm(f_ai, (k_b * e_ref).transpose(-1, -2)) * mask_lt
-        mat_p[:, :, p0:p1] = _mm(f_pi, (b_b * e_ref_o).transpose(-1, -2)) * mask_le
-        mat_q[:, :, p0:p1] = _mm(f_pi, (k_b * e_ref_o).transpose(-1, -2)) * mask_le
+        # A/B share ``f_ai`` and P/Q share ``f_pi``, so concatenating the right
+        # operands along the n axis turns four batched GEMMs into two (the n
+        # slices below are views, hence free).
+        ab = _mm(f_ai, torch.cat((b_b * e_ref, k_b * e_ref), dim=-2).transpose(-1, -2))
+        pq = _mm(f_pi, torch.cat((b_b * e_ref_o, k_b * e_ref_o), dim=-2).transpose(-1, -2))
+        mat_a[:, :, p0:p1] = ab[..., :n] * mask_lt
+        mat_b[:, :, p0:p1] = ab[..., n:] * mask_lt
+        mat_p[:, :, p0:p1] = pq[..., :n] * mask_le
+        mat_q[:, :, p0:p1] = pq[..., n:] * mask_le
 
     mat_a += _eye(n, dev)
     mat_m = mat_a
