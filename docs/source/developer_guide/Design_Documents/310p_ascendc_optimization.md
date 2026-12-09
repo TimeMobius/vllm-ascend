@@ -878,3 +878,19 @@ Qwen 侧同样工作量走 cube（fp16 matmul，数十 TFLOPS），所以 1.6 s 
 另：`VLLM_ASCEND_RWKV7_ASCENDC_DEBUG=1` 曾在每层后 `torch.npu.synchronize()`，把 32 层流水串行化，
 使 TTFT 从 5.8 s 变成 6.4 s；已移除（`aed2dd189`）。此前观察到的「0.8 s」经复核是重复 prompt 的
 prefix-cache/口径假象，非真实快路径。
+
+## 310P 上的「驱动 event 资源」是一条共同的暗线（2026-12-09）
+
+已定位的两个现象其实是**同一个根因**：310P 的驱动 event/notify 资源池很小，被 cudagraph 捕获、
+HCCL 惰性建链、异步调度重叠共同争抢，超了就出现下面两种表现：
+
+| 现象 | 报错链 | 后果 |
+|---|---|---|
+| TP 下 cudagraph 抓图 | `EE1016 Stream end capture failed` / plog `EventIdAlloc halResourceIdAlloc drvRetCode=47` | 起服务失败（我此前实测：TP=2/TP=4 最多 4 个捕获尺寸） |
+| TP=4 概率性挂死 | `rtsNotifyGetExportKey → ErrCode=207007 driver error: no event resource` → HCCL `AllGatherSlimRingFor310PExecutor` transport init ret=15 → PTA 任务队列线程 `CAN_EXIT` | **端口仍活但永久等待**（客户端 600 s 超时），且概率性出现 |
+
+结论与对策：
+- 捕获尺寸要**限量**（≤4，如 `[1,4,16,64]`），图数量、并发流越多越吃紧；
+- HCCL 建链要**提前到抓图之前预热**（先跑一次真实前向把所有 rank 的链路建好），避免请求时才惰性建链；
+- 必要时用 `--no-async-scheduling` 减少 prefill/decode 步骤重叠带来的并发 event 需求；
+- 出现「端口活但请求永久等待」时，先查 plog 里的 `207007`，不要误判成 kernel 死循环。
