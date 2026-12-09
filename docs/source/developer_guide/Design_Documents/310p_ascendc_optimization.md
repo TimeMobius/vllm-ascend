@@ -1713,3 +1713,30 @@ RECUR=ascendc VLLM_ASCEND_RWKV7_CHUNKED_PREFILL=1`，无 prefix cache。启动�
 **收官结论**：prefill 两档均领先（1700 −24%、3400 −1.8%）；decode 三项落后 9–13%，
 根因是**每个 decode step 的固定 kernel 数**（projection 只占 prefill 11%，不是主因），
 下一步需要 `msprof` 定位每步的 kernel 清单（Ascend 二进制 trace，torch profiler 不可用）。
+
+## 交付口径最终数值（2026-12-09，收尾）
+
+配置：`CSCAP=[1,4,8,16]`、`SEQS=32`、`BATCH=8192`、`UTIL=0.7`、`MRV2=1`、
+`GRAPH=FULL_AND_PIECEWISE`、`RECUR=ascendc`、`VLLM_ASCEND_RWKV7_CHUNKED_PREFILL=1`、无 prefix cache。
+
+| 指标 | 我们（3 次实测） | Qwen TP=4 | 对比 |
+|---|---|---|---|
+| TTFT 1707 tok | **1.232 / 1.248 / 1.281 s** | 1.65 s | **领先 24%** |
+| TTFT 3407 tok | **1.996 / 1.999 / 1.996 s** | 2.03 s | **领先 1.8%** |
+| TTFT 3440 tok | 1.870 / 1.876 s | — | — |
+| decode C1 | 48.26 tok/s（20.7 ms/step） | 54.1（18.48） | −10.8% |
+| decode C4 | 142.84（28.0 ms/step） | 163.6（24.45） | −12.7% |
+| decode C8 | 258.47（30.95 ms/step） | 283.7（28.20） | −8.9% |
+| 质量三条 | 全对 | — | — |
+| 启动耗时 | 4m38s | — | — |
+| 207007 / event 错误 | **0** | — | — |
+
+**prefill 每层 device 时间**（T=3440）：project 5.40 + **scan 38.53** + finalize 4.77 = **48.70 ms**
+（本轮把 scan 从 43.35 压到 38.53，−11%；整个冲刺从初始 181 ms/层降到这里）。
+
+scan 的 38.53 ms 中 kernel 本体只 ~3.5 ms，其余 ~35 ms 是 torch 侧 WY（solve 的 18 个 GEMM launch
++ 多个全尺寸中间量）。**负结果**：把 WY 的 8 个操作数 pass 改 fp16 无收益（39.47 → 40.01，
+且引入 ~5e-4 误差），已回退 —— 310P 上这些 pass 的成本在固定开销而非字节。
+
+**decode 差距的根因**：不在 projection（只占 prefill 11%），而是**每 step 的固定 kernel 数**；
+下一步需用 CANN `msprof` 解析 TP=4 的 Ascend 二进制 trace（torch profiler 在此不可用）。
