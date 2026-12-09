@@ -945,6 +945,21 @@ npu-smi info | sed -n '/Process id/,$p'
 - 不要在服务运行/启动期间 rsync 或重装 `_cann_ops_custom`，构建完成后再起服务；
 - 仍要更小的 event 预算时：`--no-async-scheduling`、捕获尺寸降到 `[1,4]`、或 `PIECEWISE` 单模式。
 
+### 2026-12-09 复测数据（TP=4 + AscendC prefill，adaptive vsplit，`[1,4,16,64]`）
+
+| 项目 | 数值 |
+|---|---|
+| 连续请求 | **30/30 全部 200**（10 长 + 20 短，零挂死） |
+| 1741-token 长请求（非流式，含 16 输出 token） | **6.34 s**（10 次 6.32–6.40 s，抖动 <1.5%） |
+| 1700 字符 TTFT（流式首 token，lead 实测） | **5.80 s**（reference 后端 8.4 s，1.45x） |
+| 同一 prompt 连打 3 次 | 6.27 / 6.26 / 6.26 s（`cached_tokens=None`，无 prefix-cache 命中） |
+| 启动 + 首请求（4 档 capture） | 2/2 PASS |
+| 短请求时延（43 token prompt） | 0.61–0.66 s —— **注意这是短请求总时延，不是 TTFT，不能与长 prompt 比较** |
+
+事件资源仍是这个配置的主要风险：本机已在完全相同配置上见过一次启动后首请求
+`207007 + CAN_EXIT` 挂死（bench-harness 于 14:15 独立复现），因此上面的 30/30 只能说明
+「无泄漏的干净设备 + 不并发构建/安装」时稳定，不能说明该竞争已消除。
+
 ### Qwen 自检（团队统一工具口径，2026-12-09）
 
 bench-harness 用探针复测 Qwen3.6-35B-A3B TP=4：TTFT 1.65 / 2.03 / 2.88 s、
