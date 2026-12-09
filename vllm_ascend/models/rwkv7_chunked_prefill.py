@@ -219,10 +219,13 @@ def chunked_varlen_scan(
 
     strict, le = _tri_masks(n, dev)
 
-    mat_a = torch.zeros(num_seq * nt, num_heads, n, n, device=dev, dtype=torch.float32)
-    mat_b = torch.zeros_like(mat_a)
-    mat_p = torch.zeros_like(mat_a)
-    mat_q = torch.zeros_like(mat_a)
+    # With row_block >= n every element is written by the single loop iteration,
+    # so zero-initialising four [n,n] buffers is four dead launches.
+    _mat_maker = torch.empty if n <= row_block else torch.zeros
+    mat_a = _mat_maker(num_seq * nt, num_heads, n, n, device=dev, dtype=torch.float32)
+    mat_b = torch.empty_like(mat_a) if n <= row_block else torch.zeros_like(mat_a)
+    mat_p = torch.empty_like(mat_a) if n <= row_block else torch.zeros_like(mat_a)
+    mat_q = torch.empty_like(mat_a) if n <= row_block else torch.zeros_like(mat_a)
     for p0 in range(0, n, row_block):
         p1 = min(p0 + row_block, n)
         ref = torch.zeros_like(lp_b[:, :, p0:p0 + 1]) if p0 == 0 else lp_b[:, :, p0 - 1:p0]
@@ -262,7 +265,7 @@ def chunked_varlen_scan(
 
     w5 = _chunk_major(w_wy.view(num_seq, nt, num_heads, n, key_dim))
     u5 = _chunk_major(u_wy.view(num_seq, nt, num_heads, n, value_dim))
-    r5 = _chunk_major(r_b.view(num_seq, nt, num_heads, n, key_dim))
+    r5 = None if kernel_path else _chunk_major(r_b.view(num_seq, nt, num_heads, n, key_dim))
     v5 = _chunk_major(v_b.view(num_seq, nt, num_heads, n, value_dim))
     # l5 / ln / ln5 / bdt5 / kdt5 only feed the torch state loop; on the kernel
     # path they are dead weight (two of them are transposed copies).
