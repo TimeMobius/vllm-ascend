@@ -856,3 +856,25 @@ Qwen 侧同样工作量走 cube（fp16 matmul，数十 TFLOPS），所以 1.6 s 
    精度可到 ~1e-6，代价 3 倍 matmul，但相对标量仍是数量级收益）。
 
 工作量估计：AscendC cube kernel + 分块数学 2–3 天；精度验证需复用现有回归脚本。
+
+## 3 天冲刺：prefill/decode 双超 Qwen（Day 1 实测基线）
+
+目标（Qwen3.6-35B-A3B TP=4 实测）：TTFT 1700 = 1.63 s、3400 = 1.97 s；decode C1 = 54.1、C8 = 283.7 tok/s。
+
+当前 xiaoke5-3b（TP=4 + AscendC prefill + ACL 图 decode，无 debug）：
+
+| 指标 | 实测 | 目标 | 差距 |
+|---|---|---|---|
+| TTFT 1700 字符 | 5.80 s | < 1.63 s | 3.6x |
+| TTFT 3400 字符 | 11.31 s | < 1.97 s | 5.7x |
+| decode C1 | 47.9 tok/s | > 54.1 | 1.13x |
+| decode C8 | 207.0 tok/s | > 283.7 | 1.37x |
+
+定位：TTFT 5.8 s ÷ 32 层 ≈ **181 ms/层**，其中 recurrent 标量扫描 ≈122 ms、其余算子 ≈60 ms。
+要达标需 **每层 ≤51 ms**，因此两件事都必须做：
+1. recurrent 扫描换 **cube 分块**（复用 `csrc/moe/chunk_gated_delta_rule_fwd_h_vllm` 的 arch20 Catlass GEMM 结构，改成双 key）；
+2. 其余 60 ms/层的算子也要压到 ~20 ms（重点查逐 token 的 Python 循环与 device 同步）。
+
+另：`VLLM_ASCEND_RWKV7_ASCENDC_DEBUG=1` 曾在每层后 `torch.npu.synchronize()`，把 32 层流水串行化，
+使 TTFT 从 5.8 s 变成 6.4 s；已移除（`aed2dd189`）。此前观察到的「0.8 s」经复核是重复 prompt 的
+prefix-cache/口径假象，非真实快路径。
