@@ -52,3 +52,20 @@ Per layer: WY prep ~10-20 ms (measured chunked torch WY without the scan loop),
 kernel ~2-3 ms (cube), output ~5-10 ms -> ~20-35 ms/layer, i.e. TTFT ~2-2.5 s
 with the current ~68 ms/layer of non-recurrent work.  The next big item after
 this is the non-recurrent 68 ms, not the scan.
+
+## Appendix: calling the aclnn op from Python without rebuilding torch
+
+The operator can be exercised directly through its aclnn API with `ctypes`:
+
+* link `libcust_opapi.so` from `vllm_ascend/_cann_ops_custom/vendors/*/op_api/lib`
+  and set `ASCEND_CUSTOM_OPP_PATH` to the matching `vendors/<vendor>` dir;
+* on this CANN build `aclCreateTensor` / `aclCreateIntArray` are exported by
+  **`libnnopbase.so`**, not `libascendcl.so` (the latter only carries
+  `aclrtMalloc` / `aclrtSynchronizeStream` / `aclrtFree`);
+* the stream argument is the little-endian integer in
+  `torch.npu.current_stream()._as_parameter_` (an 8-byte bytes object);
+* pass tensors created by torch_npu through `data_ptr()`; the aclTensor
+  view/storage dims are the torch shape and row-major element strides.
+
+A worked example lives in `/tmp/xk_chunk/aclnn_harness.py` and
+`/tmp/xk_chunk/validate_kernel.py` (not part of the repo).
