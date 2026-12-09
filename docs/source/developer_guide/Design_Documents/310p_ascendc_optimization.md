@@ -1143,3 +1143,27 @@ kernel 实测（T=512, H=10, chunk=16，32 个 chunk）：**稳态 1.16–1.31 m
 「非 recurrent 部分」（当前约 68 ms/层：投影 + finalize + token shift）。
 若那部分不优化，TTFT 仍会停在 32×(4+68) ≈ 2.3 s，达不到 Qwen 的 1.63 s。
 因此下一个主攻方向是**三段 profiling + 非 recurrent 算子优化**。
+
+### cube kernel 数值 bug 定位：Cast + 32B padding 导致「整体右移一个元素」（2026-12-09）
+
+最小用例 T=16/H=1 打印：
+
+```
+s0[1,:6] = [ 1.28418,  0.64119, -1.05154,  1.01075, -0.99044, -2.44362]
+h0[1,:6] = [-0.14722,  1.28418,  0.64111, -1.05176,  1.01074, -0.99023]
+```
+
+即 `h0_flat[i] = s0_flat[i-1]`（整体右移一个元素），开头若干元素还是 `torch.zeros` 的初值。
+转置假设被排除（`rel(h0, s0ᵀ)=1.20`，更差）。
+
+根因方向：初始状态拷贝路径 `DataCopy(fp32→workspace) → Cast(fp32→fp16) → DataCopy(fp16→GM(h))`
+在 **32 字节 padding 工作区**上错位（对应 CANN 那条 “require processing for 32 padding size” 警告），
+与 `h` 用 fp16 存储直接相关；`sa0 rel=0.385` 是 CUBE1 的 h 输入整体错位的连带结果。
+
+**修法**：把 kernel 的 `ElementH`/`ElementV` 从 `half` 改成 `float`（h/v_new 输出 fp32）：
+初始状态 fp32→fp32 不再需要 Cast，错位消失；状态全程 fp32，hi/lo 只作用于 GEMM 的 A/B 操作数。
+代价：h 的 GM 流量 ×2（每层约 0.5 MB，可忽略）。
+
+**注意**：改完后 GEMM 的 A/B 仍需 fp16，那次 `fp32→fp16` 的 Cast 必须用
+`DataCopyPad` 写到 32B 对齐 buffer 并单独验证（h_fp16 与 h_fp32 逐元素一致），
+否则同一个 padding 坑会以另一种形式复现。
