@@ -20,26 +20,47 @@
 
 import os
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from vllm_ascend.rwkv7_config import (
-    ResolvedRWKV7Config as ResolvedRWKV7Config,
+if TYPE_CHECKING:  # pragma: no cover
+    from vllm_ascend.rwkv7_config import (
+        ResolvedRWKV7Config as ResolvedRWKV7Config,
+    )
+    from vllm_ascend.rwkv7_config import (
+        RWKV7Observability as RWKV7Observability,
+    )
+    from vllm_ascend.rwkv7_config import (
+        RWKV7OperatorOverride as RWKV7OperatorOverride,
+    )
+    from vllm_ascend.rwkv7_config import (
+        RWKV7Preset as RWKV7Preset,
+    )
+    from vllm_ascend.rwkv7_config import (
+        RWKV7RecurrentBackend as RWKV7RecurrentBackend,
+    )
+
+# This module is loaded on its own by ``setup.py`` (``importlib`` spec, module
+# name ``envs``) to read build-time settings, so imports of sibling modules have
+# to stay lazy. A module-level ``from vllm_ascend...`` import would execute
+# ``vllm_ascend/__init__.py`` while the package is not importable yet and break
+# ``pip install -e .`` (build-isolated metadata generation).
+_RWKV7_LAZY_EXPORTS = frozenset(
+    {
+        "ResolvedRWKV7Config",
+        "RWKV7Observability",
+        "RWKV7OperatorOverride",
+        "RWKV7Preset",
+        "RWKV7RecurrentBackend",
+    }
 )
-from vllm_ascend.rwkv7_config import (
-    RWKV7Observability as RWKV7Observability,
-)
-from vllm_ascend.rwkv7_config import (
-    RWKV7OperatorOverride as RWKV7OperatorOverride,
-)
-from vllm_ascend.rwkv7_config import (
-    RWKV7Preset as RWKV7Preset,
-)
-from vllm_ascend.rwkv7_config import (
-    RWKV7RecurrentBackend as RWKV7RecurrentBackend,
-)
-from vllm_ascend.rwkv7_config import (
-    resolve_rwkv7_config as resolve_rwkv7_config,
-)
+
+
+def resolve_rwkv7_config() -> "ResolvedRWKV7Config":
+    """Resolve the RWKV7 configuration; see :mod:`vllm_ascend.rwkv7_config`."""
+    from vllm_ascend.rwkv7_config import resolve_rwkv7_config as _resolve
+
+    return _resolve()
+
 
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
@@ -275,8 +296,13 @@ def __getattr__(name: str):
     # lazy evaluation of environment variables
     if name in env_variables:
         return env_variables[name]()
+    # lazy evaluation of the RWKV7 config re-exports (see the note above)
+    if name in _RWKV7_LAZY_EXPORTS:
+        from vllm_ascend import rwkv7_config as _rwkv7_config
+
+        return getattr(_rwkv7_config, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__():
-    return list(env_variables.keys())
+    return list(env_variables.keys()) + sorted(_RWKV7_LAZY_EXPORTS)
