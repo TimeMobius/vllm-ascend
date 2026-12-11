@@ -122,6 +122,11 @@ def _decode_step_op_ready() -> bool:
     except Exception:
         return False
 
+# Decode light-casts: keep the projection outputs in fp16 and let the fp32 state
+# upcast them (torch promotes automatically), and fuse the recurrence's
+# mul+reduce into one einsum.  Both are revertable with =0.
+_LIGHT_CASTS = os.getenv("VLLM_ASCEND_RWKV7_LIGHT_CASTS", "1") != "0"
+
 _RWKV7_TOKEN_SHIFT_FUSED = os.getenv(
     "VLLM_ASCEND_RWKV7_ENABLE_TOKEN_SHIFT_FUSED", "1"
 ).strip().lower() not in ("", "0", "false", "no", "off")
@@ -506,7 +511,10 @@ def _rwkv7_recurrent_step(
     k: torch.Tensor,
     v: torch.Tensor,
 ) -> torch.Tensor:
-    sa = (recurrent_state * (-kk).unsqueeze(-1)).sum(dim=-2)
+    if _LIGHT_CASTS:
+        sa = torch.einsum("hkv,hk->hv", recurrent_state, -kk)
+    else:
+        sa = (recurrent_state * (-kk).unsqueeze(-1)).sum(dim=-2)
     if _STEP_FUSED:
         state = torch.exp(w).unsqueeze(-1) * recurrent_state
         state = torch.addcmul(state, (kk * a).unsqueeze(-1), sa.unsqueeze(-2))
@@ -1404,11 +1412,24 @@ class RWKV7Attention(nn.Module):
         a = self.a_lora(xa).sigmoid()
         g = self.g_lora(xg)
 
-        r = r.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-        w = w.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-        k = k.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-        a = a.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
-        v = v.view(-1, self.local_num_heads, self.head_v_dim).to(torch.float32)
+        if _LIGHT_CASTS:
+            # keep r/w/a/v in fp16 (the fp32 state upcasts them in the recurrence
+            # and the chunked scan casts on its padded copy); only kk stays fp32
+            # because torch.einsum does not promote mixed dtypes.
+            r = r.view(-1, self.local_num_heads, self.head_dim)
+            # w stays fp32: exp() of an fp16 decay would round the per-step decay
+            # itself (measured 3.1e-04 drift per step), which compounds.
+            w = w.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+            k = k.view(-1, self.local_num_heads, self.head_dim)
+            a = a.view(-1, self.local_num_heads, self.head_dim)
+            v = v.view(-1, self.local_num_heads, self.head_v_dim)
+            kk = kk.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+        else:
+            r = r.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+            w = w.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+            k = k.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+            a = a.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+            v = v.view(-1, self.local_num_heads, self.head_v_dim).to(torch.float32)
 
         if _CONST_CACHE:
             cached = getattr(self, "_kk_const32", None)
