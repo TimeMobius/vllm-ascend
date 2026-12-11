@@ -240,8 +240,13 @@ def chunked_varlen_scan(
         # A/B share ``f_ai`` and P/Q share ``f_pi``, so concatenating the right
         # operands along the n axis turns four batched GEMMs into two (the n
         # slices below are views, hence free).
-        ab = _mm(f_ai, torch.cat((b_b * e_ref, k_b * e_ref), dim=-2).transpose(-1, -2))
-        pq = _mm(f_pi, torch.cat((b_b * e_ref_o, k_b * e_ref_o), dim=-2).transpose(-1, -2))
+        # Multiply the transposed views instead of transposing the product: the
+        # elementwise kernel then writes the [K, 2n] operand contiguously, which
+        # removes the separate strided transpose pass the GEMM used to trigger.
+        bT, kT = b_b.transpose(-1, -2), k_b.transpose(-1, -2)
+        eT, eT_o = e_ref.transpose(-1, -2), e_ref_o.transpose(-1, -2)
+        ab = _mm(f_ai, torch.cat((bT * eT, kT * eT), dim=-1))
+        pq = _mm(f_pi, torch.cat((bT * eT_o, kT * eT_o), dim=-1))
         mat_a[:, :, p0:p1] = ab[..., :n] * mask_lt
         mat_b[:, :, p0:p1] = ab[..., n:] * mask_lt
         mat_p[:, :, p0:p1] = pq[..., :n] * mask_le
