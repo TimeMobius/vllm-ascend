@@ -2384,3 +2384,19 @@ C4 142.9→142.8、C8 不变、TTFT 1.19/1.91 s 不变。
 - 新增算子时，`op_host/CMakeLists.txt` 的 **`--cce-auto-sync` 必须与该平台已验证的算子保持一致**
   （310P 上用 `off`），否则会出现「编译/打包都成功、运行期找不到 kernel」的 EZ1013/EZ9999；
 - 该现象与 dtype bin 数、kernel 缓存、`jitCompile.flag`、手写 proto 均无关（这些都逐一排除过）。
+
+# per-step 固定成本里的 sampler 记账（2026-12-12 观察，待验证）
+
+20 步 trace 里有两个「不是模型」的 per-step 热点，定位依据是它们的**邻接算子**：
+
+| op | 形状 | 次数/步 | 单次 | 邻接证据 | 归属 |
+|---|---|---|---|---|---|
+| `ScatterUpdate`（**AiCPU** 版） | `32,1;1;1,1` | 1 | **85–198 µs** | 紧跟 `ArgMax(1,65536)`、`Fill`、`ZerosLike` | vLLM sampler 记账 |
+| `Cast`（标量） | `1` | ~1.3/层折算 | **5.0–5.7 µs** | 同簇、旁有 `Subs(1)` | vLLM sampler 记账 |
+
+**关键观察**：`ScatterUpdate` 的形状第一维 = **32 = `SEQS`**，因此它的成本**很可能随 `SEQS` 线性**。
+我们现在 `SEQS=32`，但 C1 只跑 1 个请求、C8 只跑 8 个 → **`SEQS=8` 理论上足够覆盖 C8**，
+若该热点真随 SEQS 线性，把 SEQS 降到 8 可白拿 0.1–0.2 ms/步（待 A/B 验证，`ab_light_seqs.sh` 的第三组）。
+
+这条同时也是与 Qwen 比对的共同成本：它的 sampler 也有同构记账，所以能降 SEQS 就是**差异化收益**。
+（注意 `SEQS` 的取值还决定 capture 档位上限与并发上限：`SEQS=8` 时 capture 用 `[1,4,8]`。）
