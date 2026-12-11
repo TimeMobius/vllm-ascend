@@ -106,6 +106,22 @@ _GNORM_FUSED = os.getenv("VLLM_ASCEND_RWKV7_GNORM_FUSED", "1") != "0"
 _CONST_CACHE = os.getenv("VLLM_ASCEND_RWKV7_CONST_CACHE", "1") != "0"
 _STEP_FUSED = os.getenv("VLLM_ASCEND_RWKV7_STEP_FUSED", "1") != "0"
 
+# Use the dedicated AscendC decode-step kernel (state update + output projection in
+# one launch) instead of the ~15-op torch fallback.  Off by default until the
+# packaged kernel is validated on the target board.
+_DECODE_STEP_OP = os.getenv("VLLM_ASCEND_RWKV7_DECODE_STEP_OP", "0") == "1"
+
+
+def _decode_step_op_ready() -> bool:
+    if not _DECODE_STEP_OP:
+        return False
+    try:
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+        return hasattr(torch.ops._C_ascend, "npu_rwkv7_decode_step_310p")
+    except Exception:
+        return False
+
 _RWKV7_TOKEN_SHIFT_FUSED = os.getenv(
     "VLLM_ASCEND_RWKV7_ENABLE_TOKEN_SHIFT_FUSED", "1"
 ).strip().lower() not in ("", "0", "false", "no", "off")
@@ -1747,6 +1763,11 @@ class RWKV7Attention(nn.Module):
                 )
                 recurrent_output = out_4d.squeeze(1)  # [B, H, 64]
                 final_recurrent_state = state_4d  # [B, H, 64, 64]
+        elif _decode_step_op_ready():
+            _r4 = lambda t: t.unsqueeze(0).contiguous()      # [T,H,D] -> [1,T,H,D]
+            _out4, final_recurrent_state = torch.ops._C_ascend.npu_rwkv7_decode_step_310p(
+                _r4(r), _r4(w), _r4(k), _r4(v), _r4(kk), _r4(a), recurrent_state)
+            recurrent_output = _out4[0]
         else:
             final_recurrent_state = _rwkv7_recurrent_step(
                 recurrent_state,
@@ -2755,6 +2776,19 @@ class RWKV7Model(nn.Module):
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
+        if envs.VLLM_ASCEND_RWKV7_FFN_W8A8:
+            # FFN-only W8A8: only ``...ffn.key`` / ``...ffn.value`` are
+            # quantized; every other linear keeps the unquantized method it
+            # would get without a quant config.
+            from vllm_ascend._310p.quantization.xk_ffn_w8a8 import (
+                XkFfnOnlyW8A8Config,
+            )
+
+            quant_config = XkFfnOnlyW8A8Config()
+            logger.info_once(
+                "RWKV7 FFN W8A8 enabled (VLLM_ASCEND_RWKV7_FFN_W8A8=1): "
+                "quantizing ffn.key/ffn.value only"
+            )
         self.config = config
         self.runtime_dtype = model_config.dtype
 
