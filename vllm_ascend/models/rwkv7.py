@@ -95,6 +95,17 @@ from vllm_ascend.ops.triton.mamba.state_index import (
 # with two ``torch.full`` + two scatter launches per layer. That host work, not
 # the kernel, was why the earlier fused variant lost to the eager
 # decomposition; the switch stays so A/B boots can restore the eager path.
+# Decode elementwise merges (each independently revertable to 0):
+#   ..._GNORM_FUSED=1  : group-norm via one F.layer_norm instead of the manual
+#                        mean/var/rsqrt/scale/shift chain (~8 launches per layer);
+#   ..._CONST_CACHE=1  : cache the fp32 copies of the constant weights
+#                        (g_norm weight/bias, k_k, k_a) instead of casting per call;
+#   ..._STEP_FUSED=1   : build the recurrent state with torch.addcmul instead of
+#                        mul+add pairs in _rwkv7_recurrent_step.
+_GNORM_FUSED = os.getenv("VLLM_ASCEND_RWKV7_GNORM_FUSED", "1") != "0"
+_CONST_CACHE = os.getenv("VLLM_ASCEND_RWKV7_CONST_CACHE", "1") != "0"
+_STEP_FUSED = os.getenv("VLLM_ASCEND_RWKV7_STEP_FUSED", "1") != "0"
+
 _RWKV7_TOKEN_SHIFT_FUSED = os.getenv(
     "VLLM_ASCEND_RWKV7_ENABLE_TOKEN_SHIFT_FUSED", "1"
 ).strip().lower() not in ("", "0", "false", "no", "off")
@@ -480,6 +491,10 @@ def _rwkv7_recurrent_step(
     v: torch.Tensor,
 ) -> torch.Tensor:
     sa = (recurrent_state * (-kk).unsqueeze(-1)).sum(dim=-2)
+    if _STEP_FUSED:
+        state = torch.exp(w).unsqueeze(-1) * recurrent_state
+        state = torch.addcmul(state, (kk * a).unsqueeze(-1), sa.unsqueeze(-2))
+        return torch.addcmul(state, k.unsqueeze(-1), v.unsqueeze(-2))
     return (
         torch.exp(w).unsqueeze(-1) * recurrent_state
         + (kk * a).unsqueeze(-1) * sa.unsqueeze(-2)
@@ -1072,7 +1087,34 @@ class RWKV7GroupNorm(nn.Module):
         # is the correct default there; other hardware keeps the fused op.
         return is_310p()
 
+    def _const32(self):
+        cached = getattr(self, "_gn_const32", None)
+        if cached is None:
+            cached = (
+                self.weight[self.value_start : self.value_end].to(torch.float32).view(
+                    1, self.local_num_heads, self.head_dim),
+                self.bias[self.value_start : self.value_end].to(torch.float32).view(
+                    1, self.local_num_heads, self.head_dim),
+            )
+            self._gn_const32 = cached
+        return cached
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _GNORM_FUSED and self._use_reference_gnorm:
+            # [T, heads*dim] -> per-head layer_norm; the manual chain below is the
+            # same mean/var/rsqrt/scale/shift decomposition in eight launches.
+            w32, b32 = self._const32() if _CONST_CACHE else (
+                self.weight[self.value_start : self.value_end].to(torch.float32).view(
+                    1, self.local_num_heads, self.head_dim),
+                self.bias[self.value_start : self.value_end].to(torch.float32).view(
+                    1, self.local_num_heads, self.head_dim))
+            xg = x.to(torch.float32).view(x.shape[0], self.local_num_heads, self.head_dim)
+            # normalise per head (no affine: the model's affine is per (head, dim),
+            # which layer_norm cannot express), then apply the per-head scale/shift.
+            out = torch.nn.functional.layer_norm(xg, (self.head_dim,), None, None, self.eps)
+            out = out * w32
+            out = out + b32
+            return out.view(x.shape[0], -1)
         weight = self.weight[self.value_start : self.value_end]
         bias = self.bias[self.value_start : self.value_end]
         x = x.to(torch.float32)
@@ -1083,8 +1125,13 @@ class RWKV7GroupNorm(nn.Module):
             # aclnnDiv is rejected inside ACL graph capture on 310P, so scale by the
             # reciprocal square root instead of dividing.
             xg = (xg - mean) * torch.rsqrt(var + self.eps)
-            xg = xg * weight.to(torch.float32).view(1, self.local_num_heads, self.head_dim)
-            xg = xg + bias.to(torch.float32).view(1, self.local_num_heads, self.head_dim)
+            if _CONST_CACHE:
+                w32, b32 = self._const32()
+                xg = xg * w32
+                xg = xg + b32
+            else:
+                xg = xg * weight.to(torch.float32).view(1, self.local_num_heads, self.head_dim)
+                xg = xg + bias.to(torch.float32).view(1, self.local_num_heads, self.head_dim)
             return xg.view(x.shape[0], -1)
         x = F.group_norm(
             x.unsqueeze(-1),
@@ -1347,14 +1394,29 @@ class RWKV7Attention(nn.Module):
         a = a.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
         v = v.view(-1, self.local_num_heads, self.head_v_dim).to(torch.float32)
 
-        local_k_k = self.k_k[self.key_start : self.key_end].view(
-            1, self.local_num_heads, self.head_dim
-        )
-        local_k_a = self.k_a[self.key_start : self.key_end].view(
-            1, self.local_num_heads, self.head_dim
-        )
-        kk = F.normalize(k * local_k_k.to(torch.float32), dim=-1, p=2.0)
-        k = k * (1 + (a - 1) * local_k_a.to(torch.float32))
+        if _CONST_CACHE:
+            cached = getattr(self, "_kk_const32", None)
+            if cached is None:
+                cached = (
+                    self.k_k[self.key_start : self.key_end].view(
+                        1, self.local_num_heads, self.head_dim).to(torch.float32),
+                    self.k_a[self.key_start : self.key_end].view(
+                        1, self.local_num_heads, self.head_dim).to(torch.float32),
+                )
+                cached = cached + (1.0 - cached[1],)
+                self._kk_const32 = cached
+            lkk, lka, lka_c = cached
+            kk = F.normalize(k * lkk, dim=-1, p=2.0)
+            k = k * torch.addcmul(lka_c, a, lka)
+        else:
+            local_k_k = self.k_k[self.key_start : self.key_end].view(
+                1, self.local_num_heads, self.head_dim
+            )
+            local_k_a = self.k_a[self.key_start : self.key_end].view(
+                1, self.local_num_heads, self.head_dim
+            )
+            kk = F.normalize(k * local_k_k.to(torch.float32), dim=-1, p=2.0)
+            k = k * (1 + (a - 1) * local_k_a.to(torch.float32))
         return r, w, k, v, kk, a, g, v_first_out
 
     def _finalize_attention_output(
