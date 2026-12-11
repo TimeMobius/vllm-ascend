@@ -25,7 +25,9 @@ decode 仍落后 9–11%，根因是三条**结构性约束**，证据链完整�
    → AscendC decode 与「`RECUR=ascendc` 标量 prefill」历史基线**都跑不了**（干净重建也无法修复，源码决定）；
 3. **TP=4 的 allReduce 是 5 KB 小消息、median 2.85 ms/次**（延迟主导），仓库内无 GEMM+allReduce 融合算子。
 另外 **7 个 env/调度配置（async-scheduling、SEQS=1/16、BATCH=2048/16384、UTIL=0.5、FULL_DECODE_ONLY）
-无一能让 C1 ≥ 50**，decode 在开关层面已饱和。
+无一能让 C1 ≥ 50**，decode 在开关层面已饱和；
+并且**投影合并的三种形态全部更慢**（1 个宽 GEMM C1 36.4 / 7 变 1 的 batched bmm C1 **31.9** / 逐 gate 基线 48.1）
+→ 在 310P 上「合并投影」这条路**已用两个极端点证伪**，不必再试。
 
 ## 怎么用（部署 / 回退）
 ```bash
@@ -2245,3 +2247,28 @@ JIT/tiling 配置能力，**不在本预算内**，故如实记录为已知约�
 `probe.py --concurrency 1` 的 C1 对**预热状态**敏感（21 ↔ 48，2.3×）。
 交付口径的 C1 必须在**长上下文预热之后**测（本仓库的做法：先跑 `ttft_chars.py`，再测 probe），
 否则会得到 21 的假低值；C4/C8 不受此影响。**结论：C1 报告值请以热态为准，并注明预热步骤。**
+
+# 投影合并的最后一试：batched bmm —— 也是负结果（2026-12-11 第八窗口）
+
+**动机**：msprof 显示 decode 每步 ~641 个 matmul × 18 µs ≈ 11.5 ms，是最大单项；#2（7→1 个
+`[2560,2496]` GEMM）省 6 次 launch 但因 M=1、N=2496 的细长形状掉到 C1 36.4。
+于是试「**batched GEMM**」：把 7 个一级投影放进一次 `bmm`（每个子 GEMM 的 N 保持原值、只 pad 到最宽 gate），
+理论上 7 launch → 1，且**不改变任何单个 GEMM 的形状**。
+
+**实现**（`/tmp/xk_perf/rwkv7_proj_batched_negative.py`，env `VLLM_ASCEND_RWKV7_PROJ_BATCHED`）：
+权重加载期 pad 成 `[7, K, n_max]`（+734 MB/rank），前向 `torch.bmm(x_stack[7,T,2560], w_stack[7,2560,640])`
+一次出 7 个投影；gate 顺序与 P3 的 `[x_r,x_w,x_k,x_v,x_a,x_g]` 严格对齐（v 复用 x_v）。
+
+**实测（热态，同窗口，交付配置其余不变）**：
+
+| 指标 | 交付基线 | batched bmm | 变化 |
+|---|---|---|---|
+| decode C1 | 48.06 | **31.9** | **−34%** |
+| decode C4 | 141.9 | 103.9 | −27% |
+| decode C8 | 258.1 | 176.5 | −32% |
+| TTFT 3400 字符 | 1.908–1.916 s | 2.006–2.057 s | +5% |
+
+**结论：310P 上 `bmm` 的 B=7、M=1 形态效率极差**（比 7 个独立 launch 还慢）。
+结合 #2（1 个宽 GEMM，C1 36.4），设计空间的两个极端都已实测：
+**合并投影 = 省 launch 的收益 ≪ 丢失的 GEMM 效率**，概念不可行，**归档为第 5 条死路**。
+回滚后已用部署脚本复核：TTFT 1.19/1.91 s、C1 48.23、C4 141.6、C8 236.8（双峰低值）、质量 3/3、PASS。
