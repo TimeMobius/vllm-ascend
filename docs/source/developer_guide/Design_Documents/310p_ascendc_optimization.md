@@ -1963,3 +1963,45 @@ elementwise 成本；其余 Cast/Index/Scatter 分布在 1–5 µs 量级、合�
   1–5 µs × 数千次；**在无 Triton、AscendC 递推算子不可用的前提下，decode 的 9–13% 差距是结构性的**。
 - 建议：**decode 侧停止追平尝试**，把「重建算子包 + 让递推算子可捕获/可用」列为独立课题；
   交付口径维持 prefill 两档领先（1700 字符领先 24%、3400 字符差 0.6%）+ decode 落后 9–13% 的现状。
+
+# prefill 的 msprof 归因（2026-12-11 第三窗口）
+
+抓取方式：`--profiler-config.profiler=torch` + `/start_profile` → 单条 **3441 token（3400 字符）**
+prefill（`max_tokens=1`）→ `/stop_profile` → `msprof --export=on`（rank0）。
+trace 内 19,995 个 kernel、总计 **1986 ms** device time（profiler 下墙钟 2.28 s，未开 profiler 时 ≈1.98 s）。
+
+| 类别 | kernel 数 | device ms | 占比 |
+|---|---|---|---|
+| **InplaceCopy** | 5,092 | **409** | **20.6%** |
+| MatMul + MatmulWeightNz | 7,838 | 490 | 24.7% |
+| hcom（allReduce） | 66 | 213 | 10.7% |
+| **Sub** | 1,314 | **201** | **10.1%** |
+| **Rwkv7ChunkFwdH（我们的 kernel）** | 32 | **164** | **8.3%** |
+| LayerNormWithImplMode（block norms） | 264 | 132 | 6.7% |
+| Mul | 898 | 95 | 4.8% |
+| Add | 991 | 71 | 3.6% |
+| Addcmul | 64 | 60 | 3.0% |
+| Cat | 128 | 36 | 1.8% |
+| **Exp** | 224 | **20** | **1.0%** |
+| InplaceZero / Div / Stack / Sigmoid | ~1,100 | ~52 | 2.6% |
+
+按输入形状看的拷贝/转置大户（合计 **285 ms ≈ 14.4%**）：
+`216,10,32,64;4` Transpose 170 ms（ab/pq 的 GEMM 右操作数转置，8/层）、
+`216,16,10,64;4` Transpose 39 ms（`_bh` 的 token↔head 交换，7/层）、
+`216,10,64,32;4` 49 ms、`216,10,16,64;4` 27 ms（chunk-major 拷贝，8/层）。
+
+## 回答三个问题
+1. **是 fp32 大张量 elementwise 吗？** 是重要一块但不是最大：`Sub 201 + Mul 95 + Add 71 + Addcmul 60
+   + Casts ~170 ≈ 597 ms（30%）`。
+2. **是 solve 的 18 个 GEMM launch 吗？** **不是**：solve 的小 GEMM（`216,10,16,16` MatMulV2）
+   只有 **61 ms（3.1%）**。
+3. **是 exp 类算子吗？** **不是**：`Exp` 仅 **20 ms（1.0%）**。
+
+## 最大的意外：**拷贝/转置类（InplaceCopy 20.6% + Transpose 14.4% ≈ 35%）超过 matmul（24.7%）**
+其中真正可归因到我们代码的是 **ab/pq 右操作数转置（5.3 ms/层）**；
+`_chunk_major` 的拷贝只占 0.8 ms/层。
+
+## 已试并回滚：`_chunk_major` 视图化（nseq==1 时恒等置换）
+把主函数里的 6 次 `permute+contiguous` 换成 view（helper 里仍做一次 fp16 cast/reshape）：
+精度不变（`test_path2` 2.93e-04 / 6.11e-04），TTFT 3400 字符 1.975/1.979/1.997 vs 基线 1.975–1.989
+→ **无可测收益**，已回滚。原因：它只去掉 0.8 ms/层的那部分，而 ab/pq 的 5.3 ms/层 才是转置大头。
