@@ -2272,3 +2272,42 @@ JIT/tiling 配置能力，**不在本预算内**，故如实记录为已知约�
 结合 #2（1 个宽 GEMM，C1 36.4），设计空间的两个极端都已实测：
 **合并投影 = 省 launch 的收益 ≪ 丢失的 GEMM 效率**，概念不可行，**归档为第 5 条死路**。
 回滚后已用部署脚本复核：TTFT 1.19/1.91 s、C1 48.23、C4 141.6、C8 236.8（双峰低值）、质量 3/3、PASS。
+
+# decode 每步的硬账：**权重带宽受限**（2026-12-12，20 步精确定量）
+
+抓取方式：交付配置 + `--profiler-config.profiler=torch`，先长上下文预热 3 次，再
+`/start_profile` → 单请求（50 prompt token，`max_tokens=20`）→ `/stop_profile`。
+trace 用**最后一个 `Rwkv7ChunkFwdH` kernel（prefill 的 32 次）之后**切分，得到**恰好 20 个 decode step**
+（83,347 个 kernel）。
+
+## 每步归因（÷20）
+| 类别 | kernel/步 | ms/步 | 占比 |
+|---|---|---|---|
+| **MatMul** | 425.1 | **9.597** | **50.2%** |
+| **elementwise**（Mul/Add/Sub/Cast/SelectV2/…) | 2391.2 | **5.264** | **27.5%** |
+| matmul 操作数 transdata | 425.0 | 1.386 | 7.3% |
+| hcom（allReduce） | 1.1 | 1.034 | 5.4% |
+| MemSet | 213.0 | 0.316 | 1.7% |
+| GatherV2 / ZerosLike / GreaterEqual | 309.4 | 0.539 | 2.8% |
+| ReduceMean/Pows/Clip/Std/LpNorm/Expand/Broadcast/Lerp/… | ~330 | 0.760 | 4.0% |
+| copy/cast | 62.9 | 0.098 | 0.5% |
+| **合计** | **4167.4** | **19.108** | 与 20.7 ms/步 对账 **92%** ✅ |
+
+## 关键判据：MatMul 是否 = 权重字节 / 带宽？ **是。**
+- 每步每 rank 需流式读取的权重（fp16、TP=4）：
+  **FFN gate/up/down 3 × 2560×2560(本地) × 32 层 = 629M 参数 = 1.26 GB**；
+  lm_head（vocab 分片）≈ 84 MB；r/k/v/o ≈ 13 MB；LoRA ≈ 2.4 MB → **合计 ≈ 1.36 GB/步**。
+- MatMul device 时间 **9.597 ms/步** → 有效带宽 **142 GB/s**。
+- **本机实测可达成带宽**（512 MB copy，chip2）：**176.6 GB/s**。
+→ **MatMul 已跑在可达带宽的 80%，decode 是「权重流」带宽受限**，不是 launch 受限；
+  **FFN 权重占字节的 93%（1.26/1.36 GB）**，是唯一的量级杠杆。
+
+## 由此得到的结论（给决策）
+1. **非量化路径的天花板就在这里**：MatMul 最多再挤 20%（→ 7.7 ms），加起来也进不了 18.5 ms/步；
+   这解释了为什么「减少 kernel 数」的所有尝试（合并投影、NZ、调度开关）都没用——瓶颈不在那里。
+2. **W8A8 是唯一能改变量级的手段**：权重字节减半 → MatMul ≈ **9.6 × 0.55 ≈ 5.3 ms**（同带宽效率下），
+   C1 20.7 → **16.5 ms/步 ≈ 60.6 tok/s**，**可越过 54.1 门槛**；C8 同步受益。
+   风险：310P 的 int8 cube 在 M=1 的可用性/精度需 `quant-probe` 验证（正在做）。
+3. **第二杠杆是 elementwise 的 5.26 ms/步（2391 kernel，75/层）**——与量化正交：
+   它的成本是 launch（~2.2 µs/kernel）而非字节，P3 那类同 shape 合并仍可再吃 1–2 ms/步。
+4. transdata 1.39 ms（每 matmul 一次输入侧转换）+ hcom 1.03 ms（5 KB / 2.85 ms 延迟主导）是固定成本。
