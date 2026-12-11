@@ -2043,3 +2043,46 @@ trace 内 19,995 个 kernel、总计 **1986 ms** device time（profiler 下墙�
 消除 ab/pq 后，剩余「可压缩」的拷贝/转置约 **115 ms（≈3.6 ms/层）**
 （`_bh` 39 + chunk-major 27 + 状态 18 + TensorMove 31），再往下需要改 `_bh` 的布局
 （让 WY 直接在 head-major 批序上算）——那是结构性改动，收益上限 ≈ −1.5…2 ms/层。
+
+# 最终交付（2026-12-11，唯一权威数值来源）
+
+代码：`feat/310p-ascendc-opt` @ `4d26c268d`（clean 树）。配置：
+`CSCAP=[1,4,8,16] SEQS=32 BATCH=8192 UTIL=0.7 GRAPH=FULL_AND_PIECEWISE MRV2=1 RECUR=ascendc
+VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0 VLLM_ASCEND_RWKV7_CHUNKED_PREFILL=1`，无 prefix cache。
+启动耗时 **4m21s**；整轮 `ERROR` **0 条**、`207007`/`no event resource` **0 条**。
+
+| 指标 | 3 次实测 | 目标 | 结论 |
+|---|---|---|---|
+| **TTFT 1700 中文字符** | **1.179 / 1.198 / 1.181 s** | < 1.63 s | ✅ **领先 28%** |
+| **TTFT 3400 中文字符** | **1.904 / 1.905 / 1.906 s** | < 1.97 s | ✅ **领先 3.3%（且极稳）** |
+| decode C1 | 48.21 / 48.15 tok/s | > 54.1 | ❌ 落后 11% |
+| decode C4 | 141.4 / 142.6 tok/s | > 163.6 | ❌ 落后 13% |
+| decode C8 | 258.1（另一次 236.2，双峰） | > 283.7 | ❌ 落后 9–17% |
+| 质量三条 | `1+1=2` / `北京是中国的首都。` / MoE 一句 | — | ✅ 全对 |
+| 精度（独立脚本） | out 2.93e-04 / vs reference 6.11e-04 | 2e-3 | ✅ |
+
+`3400 中文字符 ≈ 3473 token`（tp4 换算），`[PV]` 每层：project 5.4 / scan 38.5→ 现已降至 ~35 /
+finalize 4.8 ms；我们自己的 `Rwkv7ChunkFwdH` 占 prefill device time 的 8.3%（5.1 ms/层）。
+
+## 四条已归档的死路
+1. `BATCH=16384` / `SEQS=48`：3400 字符 2.008/1.978/2.004 → 无收益；
+2. `GRAPH=FULL_DECODE_ONLY`：C1 48.22 vs 48.15–48.26 → piecewise 边界不是 decode 固定开销来源；
+3. **投影坍缩（7 个一级投影 → 2 matmul）**：数学逐位等价（fp64 1.45e-15），但 decode C1 48.2 → **36.4**、
+   C8 258 → 210（细长 GEMM 在 310P 上 kernel 形状更差 + 非连续切片），已回滚；
+4. **权重全量 NZ**（`--additional-config {"weight_nz_mode":2}`）：C1 48.25/48.23 无变化；
+   eager 微基准的快 12–70% 在 ACL 图内被摊薄，profile 里的 TransData 是输入侧不是权重侧。
+
+## 两条结构性约束（decode 差距的根因）
+1. **310P 无 Triton** → decode 的递推只能走 `_rwkv7_recurrent_step`（纯 torch，3 个外积 + 2 个 select，
+   ~25–30 µs/层 ≈ 0.8–1.0 ms/step）；AscendC 递推算子即便可用，实测上限也只 −0.5 ms/step
+   （C1 48.2 → ~49.5），够不到 54.1。
+2. **当前算子包 `rwkv7_alt_recurrent/` 只有 1 个 tiling 变体、JIT 未产出配置**：
+   直调 T=1/4/8/16/64/512 全部失败（EZ1013 / EZ9999 "no kernel"）→
+   **连 `RECUR=ascendc` 标量 prefill 的 6.01 s 基线都跑不了**（该数字来自更早的算子包）。
+   需要完整重建算子包（补 tiling 变体或开 JIT）才能启用 AscendC decode 与标量基线。
+
+## decode 通信归因（`msprof` communication 统计）
+`hcom_allReduce` 130 次 / 1046 ms：**5 KB 消息（[1,2560] fp16）median 2.85 ms、max 18.6 ms**，
+per-call `Task Wait Time` 仅 0.13 ms → **延迟主导（≈1.8 MB/s 等效），不是带宽**；
+HCCL 流占用 span 的 29%，与计算重叠。仓库内**没有** GEMM+allReduce 融合算子
+（`mm_all_reduce` 类），TP=1 会让权重读取 4× 反而更慢 → **这是 310P + TP=4 的固有代价，归档**。
