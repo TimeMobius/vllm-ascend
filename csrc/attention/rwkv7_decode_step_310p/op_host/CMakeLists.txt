@@ -9,7 +9,7 @@ endif()
 add_ops_compile_options(
     OP_NAME RWKV7DecodeStep310P
     OPTIONS
-        --cce-auto-sync=on
+        --cce-auto-sync=off
         -Wno-deprecated-declarations
         -Werror
 )
