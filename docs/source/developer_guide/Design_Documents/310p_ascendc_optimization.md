@@ -2005,3 +2005,41 @@ trace 内 19,995 个 kernel、总计 **1986 ms** device time（profiler 下墙�
 把主函数里的 6 次 `permute+contiguous` 换成 view（helper 里仍做一次 fp16 cast/reshape）：
 精度不变（`test_path2` 2.93e-04 / 6.11e-04），TTFT 3400 字符 1.975/1.979/1.997 vs 基线 1.975–1.989
 → **无可测收益**，已回滚。原因：它只去掉 0.8 ms/层的那部分，而 ab/pq 的 5.3 ms/层 才是转置大头。
+
+## prefill 达标：消掉 ab/pq 的操作数转置（2026-12-11 第四窗口）
+
+**改动**：WY 的两个 GEMM 右操作数原本是 `cat((b*e, k*e), -2).transpose(-1,-2)`，
+转置只是 view，真正的 `[K, 2n]` 连续化发生在 `_mm` 的 fp16 cast 里 → 每层多一次 strided 转置 pass
+（msprof 里 `216,10,32,64;4` Transpose 170 ms = 5.3 ms/层）。
+改为**先转置再相乘**：`(b*e).T == b.T * e.T`（逐位相同），elementwise kernel 直接写出连续的
+`[K, 2n]`，转置 pass 消失（`torch.equal` 校验新 rhs 与旧 rhs 完全相同）。
+
+| 指标 | 改前 | 改后 |
+|---|---|---|
+| **TTFT 3400 中文字符** | 1.975 / 1.979 / 1.989 s | **1.908 / 1.935 / 1.905 s**（−3.5%） |
+| TTFT 1700 中文字符 | 1.220 / 1.226 / 1.247 s | **1.189 / 1.194 / 1.231 s** |
+| 精度（`test_path2`） | 2.93e-04 / 6.11e-04 | **不变** |
+| decode C1/C4/C8 | 48.15–48.26 / 133–143 / 251–258 | 48.29 / 142.7 / 258.1（无回归） |
+| 质量三条 | 正确 | 正确 |
+
+→ **prefill 两档全部达标**：1700 字符 1.19 s（目标 <1.63，领先 27%）、
+3400 字符 1.905–1.935 s（目标 <1.97，领先 1.8–3.3%）。
+
+## InplaceCopy 409 ms 的来源（CSV Op Name 分类）
+**不是 aclnn 内部 workspace 拷贝，全部是我们自己代码触发的转置/转换/slice 写入**：
+
+| op | 形状 | 次数 | ms | 归属 |
+|---|---|---|---|---|
+| InplaceCopy+Transpose | `216,10,32,64;4` | 128 | 60.4 | ab/pq 操作数 → **本轮已消除** |
+| InplaceCopy+Transpose | `216,10,64,32;4` | 128 | 48.6 | 同上（另一半） |
+| InplaceCopy+Transpose | `216,16,10,64;4` | 224 | 39.1 | `_bh` 的 token↔head 交换（7/层） |
+| InplaceCopy+Cast | `216,10,64,32` | 256 | 36.8 | GEMM 操作数 fp16 化（inherent） |
+| InplaceCopy+Cast | `216,10,96,64` | 64 | 29.5 | LoRA 相关 cast |
+| InplaceCopy+Transpose | `216,10,16,64;4` | 256 | 27.1 | chunk-major 拷贝（8/层） |
+| InplaceCopy+TensorMove | `3441,10,64` | 224 | 18.1 | slice 写入 |
+| InplaceCopy+Transpose | `10,216,64,64;4` | 32 | 18.0 | 状态相关 |
+| InplaceCopy+Cast | 其余 | 960 | 47.2 | 各处 dtype 转换 |
+
+消除 ab/pq 后，剩余「可压缩」的拷贝/转置约 **115 ms（≈3.6 ms/层）**
+（`_bh` 39 + chunk-major 27 + 状态 18 + TensorMove 31），再往下需要改 `_bh` 的布局
+（让 WY 直接在 head-major 批序上算）——那是结构性改动，收益上限 ≈ −1.5…2 ms/层。
