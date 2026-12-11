@@ -2353,3 +2353,34 @@ C4 142.9→142.8、C8 不变、TTFT 1.19/1.91 s 不变。
 ⇒ **elementwise 的诚实天花板 ≈ 0.4–0.5 ms/步**（不是 1–2.5）。
 量化后应这样估：**18.0–18.5 − 0.2…0.4 ≈ 17.6–18.3 ms/步 = 54.6–56.8 tok/s**，
 仍过 54.1 但余量只有 0.5–2.7 tok/s，不要按「−1 ms」留余量。
+
+# 包级缺陷的真因找到了：`--cce-auto-sync=on`（2026-12-12）
+
+## 根因
+`rwkv7_alt_recurrent` 与新建的 `rwkv7_decode_step_310p` 都报
+`EZ1013 … JSON configuration file of operator aclnn<Op>_… cannot be found`（或 `EZ9999 … does not have any kernel`）。
+对比**能正常工作**的 `Rwkv7ChunkFwdH`：它的 `op_host/CMakeLists.txt` 用 **`--cce-auto-sync=off`**，
+而这两个失败算子用 **`--cce-auto-sync=on`**。
+
+## 验证
+把两个失败算子都改成 `--cce-auto-sync=off` 后重建（`BUILD_EXIT=0`）：
+
+| 验证 | 结果 |
+|---|---|
+| `npu_rwkv7_alt_recurrent` 直调 T=1 / 512 / 1700 / 3400 | ✅ **全部返回正确形状的 out/final_state**（此前所有形状全失败） |
+| `RECUR=ascendc` 标量 prefill 路径（chunked 关） | ✅ **能跑**：TTFT 1700 字符 1.21–1.47 s、3400 字符 2.16–2.40 s（含 JIT/HCCL 重试噪声） |
+| decode 走该算子（`ASCENDC_PREFILL_ONLY=0`） | ❌ **反而慢 33%**：C1 **32.1**（基线 48.1）、C4 56（142）、C8 68（258） |
+
+**结论**：
+1. **交付可用性缺陷修复**：`RECUR=ascendc` 这条中间回退路径从「死」恢复为「可跑」——
+   这是本轮最有价值的产出（用户现在有 chunked / 标量 ascendc / 纯 torch 三条路）；
+2. 「用 1 个 AscendC launch 替掉 torch 递推能省 1.2 ms/步」的前提**被证伪**：
+   310P 上该标量算子在 ACL 图内比 torch 组合慢 3 倍（历史「0.38 vs 0.91 ms」的对比不成立于服务内），
+   因此交付继续 `PREFILL_ONLY=1`（decode 走 torch）；
+3. 为此新建的 `rwkv7_decode_step_310p` 已无必要（且它的注册走手写 proto/ops-info，仍报 EZ1013），
+   代码保留但 hook 默认关闭。
+
+## 后来人注意
+- 新增算子时，`op_host/CMakeLists.txt` 的 **`--cce-auto-sync` 必须与该平台已验证的算子保持一致**
+  （310P 上用 `off`），否则会出现「编译/打包都成功、运行期找不到 kernel」的 EZ1013/EZ9999；
+- 该现象与 dtype bin 数、kernel 缓存、`jitCompile.flag`、手写 proto 均无关（这些都逐一排除过）。
