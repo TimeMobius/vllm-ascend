@@ -2400,3 +2400,19 @@ C4 142.9→142.8、C8 不变、TTFT 1.19/1.91 s 不变。
 
 这条同时也是与 Qwen 比对的共同成本：它的 sampler 也有同构记账，所以能降 SEQS 就是**差异化收益**。
 （注意 `SEQS` 的取值还决定 capture 档位上限与并发上限：`SEQS=8` 时 capture 用 `[1,4,8]`。）
+
+# 教训：decode 优化打坏 prefill 的入口是共享函数（2026-12-12）
+
+light-casts 的第一次实现（`2e6c5f28f`）把「r/w/k/a/v 保持 fp16」写进了
+`_project_recurrent_inputs`——而这个函数是 **prefill 与 decode 共用的**；
+更糟的是该分支在函数前部 reshape 了 `kk`，而 `kk` 要到后面的 key 重标定才生成，
+于是所有调用者都抛 `UnboundLocalError: kk`，**且开关默认开着 → prefill 直接坏掉**（而 prefill 是唯一已达标项）。
+
+**修复方式（可复用的原则）**：
+- 让共享函数**保持默认不变**，把优化做成**参数**（`light_casts: bool = False`），
+  只在 `forward_decode_batch_with_cache` 这个 decode 入口传 `True`；
+- 于是 prefill 的代码路径与数值**逐位不变**，风险归零；
+- 顺手删掉多余的 `kk` cast（该位置之后的 `kk` 本就是 fp32：fp16 的 `k` × fp32 的 `k_k` 自动提升）。
+
+**审计口径**（此后改这类开关都照做）：grep 该开关的**全部**出现点，确认每个点都在目标路径上；
+本例最终只剩两处——`_rwkv7_recurrent_step` 的 einsum（decode 专用函数）与唯一的 decode 调用点。
