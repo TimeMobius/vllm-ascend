@@ -1860,3 +1860,52 @@ C1 完全相同、C4/C8 在双峰范围内 → **piecewise 的 capture 边界不
 `TTFT 1700 字符 = 1.220–1.247 s`（目标 <1.63 ✓）；`TTFT 3400 字符 = 1.975–1.989 s`（目标 <1.97，
 **中位数 1.979，仍差 ~9 ms**）。结论：3400 档已进入「测量噪声与单 op 成本同量级」的区间，
 继续靠删 op 收益有限，需要 **msprof 级**的 per-kernel device time 才能定位剩余 ~35 ms 的 scan 主体。
+
+# decode 的三项排查（2026-12-11）：AscendC decode 被算子包阻断 / msprof 归因 / 调度参数无效
+
+## 1. decode 走 AscendC kernel —— **被算子包阻断**（`VLLM_ASCEND_RWKV7_ASCENDC_PREFILL_ONLY=0`）
+
+一开就在服务启动期失败（`capture_model()` 与 eager 都一样）：
+
+```
+RuntimeError: call aclnnRWKV7AltRecurrent failed, detail: Config_Error(EZ1013):
+In the dynamic shape scenario, the JSON configuration file of operator
+aclnnRWKV7AltRecurrent_4219756_RWKV7AltRecurrent cannot be found.
+```
+
+隔离验证（直调 `torch.ops._C_ascend.npu_rwkv7_alt_recurrent`，H=10）：**T=1/4/8/16/64/512 全部失败**
+（T=1 是 EZ1013，其余 `EZ9999: Op RWKV7AltRecurrent does not have any [kernel]`）。
+包内 `op_impl/.../ascend310p/rwkv7_alt_recurrent/` 只有**一个**预编译变体
+（`RWKV7AltRecurrent_de891626...json/.o`，`blockDim=-1`），且 JIT 未产出目标形状的 json
+→ 该算子在本包内**任何形状都不可用**（对比：`Rwkv7ChunkFwdH` 有 4 个变体，工作正常）。
+影响：**当前包无法运行「RECUR=ascendc 标量 prefill」基线**（6.01 s 那组数字来自更早的包），
+decode 的 AscendC 路径在补齐 tiling 变体/开启 JIT 之前不可试。
+
+## 2. msprof 归因：decode 的 device time 花在哪
+
+用 `msprof --export=on` 解析 tp4 那次 decode-only 抓取（rank0，2.8 GB Ascend trace → CSV 成功）：
+
+| 类别 | kernel 数 | 占 kernel | device ms | 占时间 |
+|---|---|---|---|---|
+| **MatMul** | 41,656 | 11.5% | **753** | **28.9%** |
+| allReduce (TP) | 130 | 0.0% | 1,046 | 40.1%（8 ms/call，疑似含排队等待） |
+| **elementwise**（Mul/Add/Sub/Addcmul/Cast/SelectV2/ReduceSum/Transpose/Index/Scatter…） | **207,754** | **57.2%** | 462 | 17.7% |
+| **matmul 的 weight TransData** | **39,288** | **10.8%** | 125 | 4.8% |
+| 我们的 `Rwkv7ChunkFwdH` | 64 | 0.0% | 48 | 1.9%（**prefill 专属**，decode 不涉及） |
+| MemSet / ZerosLike / GatherV2 / GreaterEqual | ~41k | 11% | ~67 | 2.6% |
+
+单 kernel 单价：MatMul 22.7 µs/call、TransData 3.3 µs、Mul 2.7 µs、Cast 1.5 µs、SelectV2 2.6 µs。
+
+**结论（三个可落地项，按确定性排序）**：
+1. **weight TransData 缓存**（39,288 次，≈ 每个 matmul 一次）：权重每次调用都做 NZ/ND 转换，
+   说明这些 linear 的权重没有缓存成 NZ 格式 → 缓存后可少掉约 1/6 的 kernel 数（~620 个/step），
+   预期 **−1…2 ms/step**。机械改动、风险低。
+2. **elementwise 的 kernel 数**（57% 的 kernel 只占 17.7% 时间）：`Cast` 44,388、`Mul` 35,208、
+   `Add` 22,328、`SelectV2` 18,496、`Addcmul` 16,128 —— 合并同 shape 的链（P3 那类）仍是最直接的路。
+3. **allReduce**：8 ms/call 的记录值远大于单步预算，应含排队/等待，需用
+   `msprof --rule communication` 单独归因后再动（不要据此下结论）。
+
+## 3. 调度参数 sweep —— 负结果
+
+`BATCH=16384 SEQS=48`：TTFT 1700 字符 1.218/1.257/1.279（基线 1.220–1.247）；
+3400 字符 **2.008/1.978/2.004**（基线 1.975–1.989）→ **无收益**，交付配置保持 `BATCH=8192 SEQS=32`。
