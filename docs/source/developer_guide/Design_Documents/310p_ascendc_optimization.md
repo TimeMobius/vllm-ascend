@@ -2427,3 +2427,22 @@ light-casts 的第一次实现（`2e6c5f28f`）把「r/w/k/a/v 保持 fp16」写
 
 **审计口径**（此后改这类开关都照做）：grep 该开关的**全部**出现点，确认每个点都在目标路径上；
 本例最终只剩两处——`_rwkv7_recurrent_step` 的 einsum（decode 专用函数）与唯一的 decode 调用点。
+
+# 新增模型侧开关的检查清单（2026-12-12，每次加开关都过一遍）
+
+`rwkv7.py` 里所有 env 开关的落点与安全性依据（`grep -n "<SWITCH>" vllm_ascend/models/rwkv7.py` 自查）：
+
+| 开关 | 落点 | 共享 prefill？ | 安全性依据 |
+|---|---|---|---|
+| `_LIGHT_CASTS`（`..._LIGHT_CASTS`） | `forward_decode_batch_with_cache` 的唯一调用点（作为**参数**传入）+ `_rwkv7_recurrent_step` 的 einsum | ❌ decode-only | 共享函数默认值 `light_casts=False` → prefill 路径逐位不变 |
+| `_STEP_FUSED`（`..._STEP_FUSED`） | `_rwkv7_recurrent_step`（调用点仅 `forward_decode_batch:1796`） | ❌ | 该函数只被 decode 调用 |
+| `_DECODE_STEP_OP`（`..._DECODE_STEP_OP`） | decode else-branch（默认关，包缺陷未修） | ❌ | 默认 0，不起作用 |
+| `_GNORM_FUSED` / `_CONST_CACHE` | `RWKV7GroupNorm.forward` / `_project_recurrent_inputs` | ✅ **共享** | 数值已验证（layer_norm 等价 1.60e-07；常量缓存逐位等价）+ prefill TTFT 1.19/1.91 s 实测 |
+| `_RWKV7_TOKEN_SHIFT_FUSED` 等 token-shift 开关 | `_shift_delta` / 自定义 shift op | ✅ 共享 | 文本 A/B 逐字符一致 |
+| `_CHUNKED_*`（kernel / compose / scan 等） | chunked prefill 扫描内部 | ❌ prefill-only | 有独立数值门禁（`test_path2.py` 2.93e-04） |
+
+**规则**（由 light-casts 的 `UnboundLocalError` 事故总结）：
+1. 共享函数默认行为不变，优化做成**显式参数**，只在目标入口传 `True`；
+2. 不要在一个函数前部引用「后面才算出来」的变量（`kk` 事故）；
+3. 发版前 `grep` 该开关的**全部**出现点，逐点确认它落在目标路径上；
+4. 共享路径上的开关必须有独立数值验证 + 一次 prefill 实测（TTFT 或 `test_path2.py`）。
