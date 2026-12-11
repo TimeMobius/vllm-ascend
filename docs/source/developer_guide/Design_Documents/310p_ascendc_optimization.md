@@ -2446,3 +2446,51 @@ light-casts 的第一次实现（`2e6c5f28f`）把「r/w/k/a/v 保持 fp16」写
 2. 不要在一个函数前部引用「后面才算出来」的变量（`kk` 事故）；
 3. 发版前 `grep` 该开关的**全部**出现点，逐点确认它落在目标路径上；
 4. 共享路径上的开关必须有独立数值验证 + 一次 prefill 实测（TTFT 或 `test_path2.py`）。
+
+# 量化方案（W8A8）：只动 FFN 与 lm_head（2026-12-12）
+
+## 为什么是这些
+decode 的硬账（20 步实测）：MatMul 9.60 ms/步里，按**权重字节**排：
+FFN key/value 三件套（per-rank 839 MB/步，**62% 的字节**，quant-probe 实测 8.19 ms/步 NZ-fp16）、
+lm_head（474 µs/步，**177 GB/s 已到 HBM 峰值**，纯字节受限）。两者都是「每字节只用一次」的流式读，
+int8 减半字节 → 收益接近线性：
+| 模块 | fp16（实测/推算） | int8（实测） | 收益 |
+|---|---|---|---|
+| FFN key/value（32 层 × 2 matmul） | 8.19 ms/步（NZ） | **4.67 ms/步**（含 96 次 `npu_dynamic_quant` 为 4.94） | **−3.3…−4.0 ms/步** |
+| lm_head MatMul | 474 µs/步 | 待填（预期 ~237 µs） | 待填 |
+
+## 为什么不量化 q/k/v / LoRA / o_proj
+| 目标 | 不采用的原因 |
+|---|---|
+| **q/k/v 等一级投影** | M=1 窄形状下 int8 **更慢**：87.5 µs vs fp16 71.7 µs（int8 的 dequant/scale 开销压不住 640 宽的小 GEMM） |
+| **LoRA（a/w/g 等）** | 每层 8 个 96–320 宽的小 matmul，单次已接近 **40 µs 的 per-call 下限**，量化只增加 dequant 开销 |
+| **`o_proj`** | 负收益：权重 1.6 MB，int8 省 0.16 ms/步，但每次 replay 多 **9 µs transdata × 32 层 = 0.29 ms/步** → **净 −0.13 ms/步**（变慢） |
+| **W8A16** | 310P 的 TBE 在 W8A16 上**直接崩溃**（构建期失败），不可用 |
+
+## 落地要点
+- 非 FFN 的 linear **必须**继续用 `AscendUnquantizedLinearMethod`（**FRACTAL_NZ**）——
+  误回退成 vLLM 的 `UnquantizedLinearMethod`（ND）会每步多 **573 个 TransData、+5.23 ms/步**
+  （quant-probe 2026-12-12 实测并修复）；
+- **`--cce-auto-sync=off`** 是本平台新增算子的硬性要求（见「包级缺陷的真因」一节）；
+- 精度（quant-probe 的链路验证，待最终复测确认）：
+  **32 层链输出相对误差 1.159e-2、单层残差 1.18e-3**——32 层累积是主要风险，验收时必须带
+  32-token 逐字符对比 + 质量三条。
+
+# 已知约束与未采用方案（截至 2026-12-12）
+
+| 方案 | 结论 | 证据 |
+|---|---|---|
+| 投影合并（7→1 宽 GEMM / 7→1 batched bmm / 中间分组） | ❌ 全部更慢 | C1 48.1 → **36.4**（宽 GEMM）/ **31.9**（bmm）；省 launch 的收益 ≪ 丢失的 GEMM 效率 |
+| 权重全量 NZ（`weight_nz_mode=2`） | ❌ 无收益 | C1 48.25/48.23 不变（eager 微基准的快被 ACL 图摊平） |
+| `SEQS=8` 降 sampler 记账 | ⚠️ 上界仅 **0.055 ms/步** | `ScatterUpdate(32,1)` 是 **AiCPU 派发**受限（73.4 µs、离散 3.5×），非 slot 线性 |
+| 专用 decode 递推算子（AscendC 单 launch） | ❌ 前提被证伪 | 走 `npu_rwkv7_alt_recurrent`：C1 **32.1**（torch 48.1）→ 310P 上标量算子比 torch 组合慢 3× |
+| `BATCH`/`SEQS` 调度 sweep（16384/48/2048/16/1） | ❌ 无收益 | 7 个配置无一 ≥50（最好 48.35，与基线在噪声内） |
+| `GRAPH=FULL_DECODE_ONLY` / `async-scheduling` / `UTIL=0.5` | ❌ 无收益（后者曾误判为有害，实为冷测伪影） | 见「C1 双峰伪影」一节 |
+| 向量算子融合（AscendC elementwise） | ❌ 310P 上不产生结果 | 310P 向量算子失效（`Muls` 自检 0、`Exp` 恒返回 1.0），MIX 模式下多次踩中 |
+| 新增 `rwkv7_decode_step_310p` 算子 | ⏸ 代码保留、hook 默认关 | 走手写 proto/ini 注册，仍报 EZ1013（与 alt_recurrent 的旧缺陷同源） |
+
+## 结构性约束（三条，均已定量）
+1. **310P 无 Triton** → decode 递推只能纯 torch（3 个外积 + 2 个 select/层）；
+2. **算子包**：`--cce-auto-sync=on` 会产出「编译全绿、运行期 EZ1013/EZ9999」的坏包（已修复，见上文）；
+3. **TP=4 的 allReduce** 是 5 KB 小消息、median 2.85 ms/次（**延迟主导**，`Task Wait` 仅 0.13 ms），
+   仓库内无 GEMM+allReduce 融合算子。
