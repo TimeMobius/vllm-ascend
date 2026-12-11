@@ -2086,3 +2086,42 @@ finalize 4.8 ms；我们自己的 `Rwkv7ChunkFwdH` 占 prefill device time 的 8
 per-call `Task Wait Time` 仅 0.13 ms → **延迟主导（≈1.8 MB/s 等效），不是带宽**；
 HCCL 流占用 span 的 29%，与计算重叠。仓库内**没有** GEMM+allReduce 融合算子
 （`mm_all_reduce` 类），TP=1 会让权重读取 4× 反而更慢 → **这是 310P + TP=4 的固有代价，归档**。
+
+# 调度器开关 sweep 与交付复核（2026-12-11 第五窗口）
+
+## 调度器层三个开关 —— 全部不可用/负收益
+| 配置 | C1 | C4 | C8 | 结论 |
+|---|---|---|---|---|
+| 交付（`SEQS=32`，无额外 flag） | **48.02 / 47.79** | 142.4 / 141.8 | 258.4 / 257.8 | 基线 |
+| `--num-scheduler-steps 2` | — | — | — | **该 vLLM 版本已移除该参数**（V1：`unrecognized arguments`） |
+| `--async-scheduling` | **21.09** | 142.3 | 258.3 | **C1 劣化 2.3×** → 拒绝 |
+| `--max-num-seqs 16` | **20.82** | 142.4 | 258.2 | **C1 劣化 2.3×** → 拒绝 |
+
+关键对照：同一时段回到交付配置重测，C1 立刻恢复 **48.0/47.8** → 两个 flag 的劣化是**真实的**，
+不是环境漂移（同一次会话内主机 load 0.12、仅 4 个 worker 在跑）。
+两个互不相关的 flag 都把 C1 压到 ~21（≈47 ms/step）而 C4/C8 完全不变，**机理未查明**
+（怀疑让单请求 decode 走了不同的执行路径），因此**两者都不进入交付配置**。
+
+## 交付复核（干净状态，HEAD `25afb556e`，本轮无代码改动）
+启动后：`ERROR` 0 条、`207007` 0 条；质量三条全对。
+
+| 指标 | 本次 3 次 | 上一次最终表 | 结论 |
+|---|---|---|---|
+| TTFT 1700 字符 | **1.230 / 1.230 / 1.231 s** | 1.179 / 1.198 / 1.181 | 稳定（启动间 ±2%），均 <1.63 ✅ |
+| TTFT 3400 字符 | **1.920 / 1.907 / 1.930 s** | 1.904 / 1.905 / 1.906 | 稳定（±0.7%），均 <1.97 ✅ |
+| decode C1 | 48.02 / 47.79 | 48.21 / 48.15 | 稳定 |
+| decode C4 | 142.4 / 141.8 | 141.4 / 142.6 | 稳定 |
+| decode C8 | 258.4 / 257.8 | 258.1 | 稳定（偶发 236 双峰） |
+
+## 推荐启动参数（交付）
+```
+CSCAP=[1,4,8,16]  SEQS=32  BATCH=8192  UTIL=0.7  GRAPH=FULL_AND_PIECEWISE  MRV2=1
+RECUR=ascendc  VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0  VLLM_ASCEND_RWKV7_CHUNKED_PREFILL=1
+EXTRA_ARGS="--no-enable-prefix-caching"
+```
+**不要加**：`--async-scheduling`、`--max-num-seqs 16`（均把 C1 打到 ~21）、
+`--additional-config {"weight_nz_mode":2}`（无收益）、`BATCH=16384`/`SEQS=48`（无收益）。
+
+## 任务 2（重建算子包）未执行
+本轮时间用于调度器 sweep 与交付复核；「重建算子包以启用 AscendC decode」仍是**未验证的最后杠杆**
+（估 −0.5 ms/step → C1 ≈ 49.5，够不到 54.1），已作为结构性约束记录在「最终交付」一节。
