@@ -2125,3 +2125,36 @@ EXTRA_ARGS="--no-enable-prefix-caching"
 ## 任务 2（重建算子包）未执行
 本轮时间用于调度器 sweep 与交付复核；「重建算子包以启用 AscendC decode」仍是**未验证的最后杠杆**
 （估 −0.5 ms/step → C1 ≈ 49.5，够不到 54.1），已作为结构性约束记录在「最终交付」一节。
+
+# 可用性核查：算子包干净重建 + 三条路径实测（2026-12-11 第六窗口）
+
+## 做了什么
+1. **彻底清理后重建**：删除 `k310/build` 与 `vllm_ascend/_cann_ops_custom`，`bash csrc/build_aclnn.sh`
+   → `BUILD_EXIT=0`；rsync 到运行树后符号校验
+   `nm -D | grep -cE "aclnnRwkv7ChunkFwdH|aclnnRWKV7AltRecurrent"` = **4** ✅；
+2. **交付路径复测**（chunked + 交付配置，重建后的包）：TTFT 1700 字符 1.182/1.191/1.235 s、
+   3400 字符 1.914/1.932/1.933 s，decode C1 48.18 / C4 142.5 / C8 237–258，`ERROR` 0 条
+   → **重建未影响交付数值** ✅
+3. **标量路径实测**（`RECUR=ascendc` + chunked 关闭）：服务启动期即失败，日志 9 次
+   `Config_Error(EZ1013): the JSON configuration file of operator aclnnRWKV7AltRecurrent_4219756_...
+   cannot be found`，**服务起不来** ❌
+
+## 为什么重建补不出变体（结论：源码决定，重建无效）
+干净重建后 `op_impl/.../ascend310p/rwkv7_alt_recurrent/` 仍然只有
+**1 个**变体：`RWKV7AltRecurrent_de89162630014e5e687f09aebdbac53b.{json,o}`（`blockDim=-1`），
+与重建前**逐字节同源**（哈希相同）。原因：该 op def 只声明 **2 个完全相同**的 dtype bin
+（六输入/两输出全是 `DT_FLOAT`）→ 只产出一个 kernel 变体；
+而 `Rwkv7ChunkFwdH` 的 4 个变体来自它 8 个 dtype bin 去重后的 4 种组合——**不是 tiling 变体**。
+运行期 aclnn 却按「动态形状 + 参数哈希」（`_4219756_`）去找 json，与发货的 `_de891626_` 不匹配，
+因此**任何形状都不可用**（直调 T=1/8/64/512/1700/3400 全部失败）。这需要 CANN op-package 侧的
+JIT/tiling 配置能力，**不在本预算内**，故如实记录为已知约束。
+
+## 三条路径的可用性矩阵（交付事实）
+| 路径 | 开关 | 状态 | 证据 |
+|---|---|---|---|
+| **chunked（我们的 AscendC kernel）** | `VLLM_ASCEND_RWKV7_CHUNKED_PREFILL=1` | ✅ **可用，交付主路径** | TTFT 1.19/1.92 s、decode C1 48.2、精度 2.93e-04 |
+| **reference（纯 torch）** | chunked 关 + `RECUR=reference` | ✅ **可用（回退路径）** | 同 prompt 文本 A/B 与 kernel 路径**逐字符相同**（32/32） |
+| **ascendc 标量（`npu_rwkv7_alt_recurrent`）** | `RECUR=ascendc`（chunked 关）或 `ASCENDC_PREFILL_ONLY=0` | ❌ **不可用（包缺陷）** | `EZ1013` 于启动期/所有形状；重建后产物哈希不变 |
+
+→ 交付可用性：**主路径 + 回退路径都可用**；标量路径不可用，但其不可用性**不影响交付**（它只是
+更慢的历史基线），并且已定位到包级原因、留待 CANN 侧修复。
