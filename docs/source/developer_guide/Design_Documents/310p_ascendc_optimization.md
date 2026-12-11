@@ -1,3 +1,50 @@
+# TL;DR — 310P RWKV7 chunked prefill 最终结论（2026-12-11）
+
+**一句话**：RWKV7 的分块 prefill 扫描已用自研 AscendC cube kernel 在 4×310P 上跑通并**超过 Qwen 基线**；
+decode 仍落后 9–11%，根因是三条**结构性约束**，证据链完整。
+
+## 达成了什么
+| 指标 | 数值（3 次） | 目标 | 结论 |
+|---|---|---|---|
+| TTFT 1700 中文字符 | **1.184 / 1.214 / 1.214 s** | < 1.63 s | ✅ 领先 ~25% |
+| TTFT 3400 中文字符（≈3473 token） | **1.908 / 1.908 / 1.916 s** | < 1.97 s | ✅ 领先 ~2.7% |
+| 精度 vs torch 路径 / vs 递推参考 | **2.93e-04 / 6.11e-04** | < 2e-3 | ✅ |
+| kernel 路径 vs reference 路径 | **逐字符相同**（32/32 贪心 token） | — | ✅ |
+| 服务日志 | `ERROR` 0、`207007` 0；启动 4m21s | — | ✅ |
+
+## 没达成什么（如实）
+| 指标 | 数值 | 目标 | 差距 |
+|---|---|---|---|
+| decode C1 | **48.06 tok/s**（20.8 ms/step） | > 54.1 | **−11%** |
+| decode C4 | 141.9 tok/s | > 163.6 | −13% |
+| decode C8 | **258.1 tok/s**（另见 236 双峰） | > 283.7 | **−9%** |
+
+**三条结构性约束**（均有 msprof/实验证据，见后文「已知约束」）：
+1. **310P 无 Triton** → decode 递推只能纯 torch（3 个外积 + 2 个 select/层）；
+2. **算子包缺陷**：`rwkv7_alt_recurrent` 只发 1 个预编译变体、运行期按参数哈希找不到 json（EZ1013）
+   → AscendC decode 与「`RECUR=ascendc` 标量 prefill」历史基线**都跑不了**（干净重建也无法修复，源码决定）；
+3. **TP=4 的 allReduce 是 5 KB 小消息、median 2.85 ms/次**（延迟主导），仓库内无 GEMM+allReduce 融合算子。
+另外 **7 个 env/调度配置（async-scheduling、SEQS=1/16、BATCH=2048/16384、UTIL=0.5、FULL_DECODE_ONLY）
+无一能让 C1 ≥ 50**，decode 在开关层面已饱和。
+
+## 怎么用（部署 / 回退）
+```bash
+bash /root/xk-home/deploy-xiaoke-chunked.sh      # 预检 → 启动 → 预热+验收(±15%) → 停服，一次跑完
+# 或仓库内：scripts/deploy_xiaoke_chunked_310p.sh
+```
+三条路径：**chunked（交付，`CHUNKED_PREFILL=1`）/ reference（回退，`RECUR=reference` 且不开 chunked，
+与 kernel 逐字符等价）/ ascendc 标量（❌ 包缺陷，不可用）**。
+回退：`git checkout -- vllm_ascend/models/rwkv7.py vllm_ascend/models/rwkv7_chunked_prefill.py`
+（纯 Python，无需重建）；运行期开关 `..._CHUNKED_KERNEL=0` / `..._COMPOSE_FUSED=0`。
+
+## 测量方法学（必须遵守，否则数字会错）
+- **C1 必须热态测**：冷启动下 `probe.py --concurrency 1` 给 **21**，长上下文预热后才是 **48**（2.3× 伪影）；
+  `deploy-xiaoke-chunked.sh` 已内置预热；C4/C8 不受影响。
+- 310P **每个新 shape 首次调用要 JIT 5–15 s**（干净重建算子包后会重新 JIT，自检会慢一次）。
+- 图 capture **≤4 档**；`CSCAP=[1,4,8,16]` 是实测可用集，`[1,4,16,64]` 会 `207007` event 耗尽。
+- **构建 / rsync `_cann_ops_custom` 期间不得起服务**；停服要杀整棵进程树 + 等 25–30 s。
+
+---
 # 310P 性能攻坚路线（WIP）
 
 分支：`feat/310p-ascendc-opt`（基于 `fix/rwkv7-api-compat` @ 410f74f8a）
