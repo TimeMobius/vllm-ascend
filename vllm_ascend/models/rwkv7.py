@@ -1373,6 +1373,7 @@ class RWKV7Attention(nn.Module):
         hidden_states: torch.Tensor,
         delta: torch.Tensor,
         v_first: torch.Tensor | None,
+        light_casts: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1412,7 +1413,7 @@ class RWKV7Attention(nn.Module):
         a = self.a_lora(xa).sigmoid()
         g = self.g_lora(xg)
 
-        if _LIGHT_CASTS:
+        if light_casts:
             # keep r/w/a/v in fp16 (the fp32 state upcasts them in the recurrence
             # and the chunked scan casts on its padded copy); only kk stays fp32
             # because torch.einsum does not promote mixed dtypes.
@@ -1423,7 +1424,8 @@ class RWKV7Attention(nn.Module):
             k = k.view(-1, self.local_num_heads, self.head_dim)
             a = a.view(-1, self.local_num_heads, self.head_dim)
             v = v.view(-1, self.local_num_heads, self.head_v_dim)
-            kk = kk.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
+            # kk is produced further down and is already fp32 there (fp16 k times
+            # the fp32 k_k constant), so it needs no cast here.
         else:
             r = r.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
             w = w.view(-1, self.local_num_heads, self.head_dim).to(torch.float32)
@@ -1536,6 +1538,7 @@ class RWKV7Attention(nn.Module):
             hidden_states,
             delta,
             v_first,
+            light_casts=_LIGHT_CASTS,
         )
         from vllm_ascend.ops.triton.fla.rwkv7_recurrent_t1 import (
             rwkv7_recurrent_t1_cache,
