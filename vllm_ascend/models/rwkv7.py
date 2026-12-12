@@ -3082,7 +3082,6 @@ class RWKV7ForCausalLM(
                     config.hidden_size,
                     quant_config=vllm_config.quant_config,
                     prefix=maybe_prefix(prefix, "lm_head"),
-                    quant_config=lm_head_quant_config,
                 )
             self.logits_processor = LogitsProcessor(config.vocab_size)
         else:
