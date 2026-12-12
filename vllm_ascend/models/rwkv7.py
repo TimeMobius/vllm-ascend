@@ -125,7 +125,11 @@ def _decode_step_op_ready() -> bool:
 # Decode light-casts: keep the projection outputs in fp16 and let the fp32 state
 # upcast them (torch promotes automatically), and fuse the recurrence's
 # mul+reduce into one einsum.  Both are revertable with =0.
-_LIGHT_CASTS = os.getenv("VLLM_ASCEND_RWKV7_LIGHT_CASTS", "1") != "0"
+# Measured NEGATIVE on 310P (2026-12-12 same-session A/B on top of FFN_W8A8=1):
+# C1 53.41 -> 52.83, C4 153.2 -> 150.9, C8 273.2 -> 270.1.  Keeping r/a/k/v in
+# fp16 makes each recurrence op upcast its own operands, so it adds kernels
+# instead of removing casts.  Left available (=1) for other shapes, off by default.
+_LIGHT_CASTS = os.getenv("VLLM_ASCEND_RWKV7_LIGHT_CASTS", "0") == "1"
 
 _RWKV7_TOKEN_SHIFT_FUSED = os.getenv(
     "VLLM_ASCEND_RWKV7_ENABLE_TOKEN_SHIFT_FUSED", "1"
@@ -512,7 +516,9 @@ def _rwkv7_recurrent_step(
     v: torch.Tensor,
 ) -> torch.Tensor:
     if _LIGHT_CASTS:
-        sa = torch.einsum("hkv,hk->hv", recurrent_state, -kk)
+        # ellipsis so the same code works for [H,K,V] (eager decode) and
+        # [B,H,K,V] (the graph-capture pass runs with the batch dim present).
+        sa = torch.einsum("...kv,...k->...v", recurrent_state, -kk)
     else:
         sa = (recurrent_state * (-kk).unsqueeze(-1)).sum(dim=-2)
     if _STEP_FUSED:
@@ -2964,12 +2970,26 @@ class RWKV7ForCausalLM(
 
         if get_pp_group().is_last_rank:
             if config.tie_word_embeddings:
+                # Tied embeddings: lm_head aliases the input embedding table, so
+                # it must stay fp16 even when VLLM_ASCEND_RWKV7_LMHEAD_W8A8=1.
                 self.lm_head = self.model.embed_tokens
             else:
+                lm_head_quant_config = None
+                if envs.VLLM_ASCEND_RWKV7_LMHEAD_W8A8:
+                    from vllm_ascend._310p.quantization.xk_ffn_w8a8 import (
+                        XkFfnOnlyW8A8Config,
+                    )
+
+                    lm_head_quant_config = XkFfnOnlyW8A8Config()
+                    logger.info_once(
+                        "RWKV7 lm_head W8A8 enabled "
+                        "(VLLM_ASCEND_RWKV7_LMHEAD_W8A8=1)"
+                    )
                 self.lm_head = ParallelLMHead(
                     config.vocab_size,
                     config.hidden_size,
                     prefix=maybe_prefix(prefix, "lm_head"),
+                    quant_config=lm_head_quant_config,
                 )
             self.logits_processor = LogitsProcessor(config.vocab_size)
         else:
@@ -3005,7 +3025,14 @@ class RWKV7ForCausalLM(
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        logits_dtype = getattr(self.lm_head, "weight", hidden_states).dtype
+        weight = getattr(self.lm_head, "weight", None)
+        # A quantized lm_head stores its weight as int8; casting the hidden
+        # states to that dtype would be wrong (and npu_dynamic_quant rejects
+        # int8 input). Fall back to the activation dtype in that case.
+        if weight is None or weight.dtype in (torch.int8, torch.uint8):
+            logits_dtype = hidden_states.dtype
+        else:
+            logits_dtype = weight.dtype
         return self.logits_processor(self.lm_head, hidden_states.to(logits_dtype))
 
     @classmethod
