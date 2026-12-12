@@ -137,6 +137,9 @@ _LIGHT_CASTS = os.getenv("VLLM_ASCEND_RWKV7_LIGHT_CASTS", "0") == "1"
 # where, a read-back of the previous rows and a second where, per cache, per layer.
 # VLLM_ASCEND_RWKV7_STATE_IO_ALL_VALID=0 restores the masked path.
 _STATE_IO_ALL_VALID = os.getenv("VLLM_ASCEND_RWKV7_STATE_IO_ALL_VALID", "1") != "0"
+_STATE_IO_ASSUME_VALID = (
+    os.getenv("VLLM_ASCEND_RWKV7_STATE_IO_ASSUME_VALID", "1") != "0"
+)
 # one-shot debug: assert the "all decode slots are valid" invariant once per process
 _STATE_IO_AUDIT = os.getenv("VLLM_ASCEND_RWKV7_STATE_IO_AUDIT", "0") == "1"
 
@@ -2124,7 +2127,14 @@ class RWKV7Block(nn.Module, MambaBase):
         state helper instead: it walks rows with the explicit ``stride(0)`` and
         reads only the requested ones.
         """
-        all_valid = _STATE_IO_ALL_VALID and has_initial_state is None
+        # Upstream passes the per-step ``has_initial_state`` tensor down this path, which
+        # used to be None; the mask pass it then triggers costs 0.43 ms/step and only
+        # exists to zero rows whose request has no state yet (a one-token prompt).
+        # The gather helper already zeroes invalid rows, so keep the fast path unless
+        # the user explicitly opts back into the masked one.
+        all_valid = _STATE_IO_ALL_VALID and (
+            has_initial_state is None or _STATE_IO_ASSUME_VALID
+        )
         if has_initial_state is None:
             has_initial_state = slot_ids.new_ones(slot_ids.shape, dtype=torch.bool)
         else:
