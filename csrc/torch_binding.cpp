@@ -56,7 +56,6 @@
 #include "attention/kda_layout_swap12/kda_layout_swap12_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
 #include "attention/rwkv7_alt_recurrent/rwkv7_alt_recurrent_torch_adpt.h"
-#include "moe/rwkv7_chunk_fwd_h/rwkv7_chunk_fwd_h_torch_adpt.h"
 #include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/sparse_attention_score/sparse_attention_score_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
@@ -2883,6 +2882,7 @@ std::tuple<at::Tensor, at::Tensor> LightningIndexer(
 
 #ifdef ASCEND_PLATFORM_310P
 #include "attention/rwkv7_alt_recurrent/rwkv7_alt_recurrent_torch_adpt.h"
+#include "moe/rwkv7_chunk_fwd_h/rwkv7_chunk_fwd_h_torch_adpt.h"
 // Pybind on Ascend 310P
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
