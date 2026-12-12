@@ -1,0 +1,528 @@
+# 310P 性能攻坚路线（WIP）
+
+分支：`feat/310p-ascendc-opt`（基于 `fix/rwkv7-api-compat` @ 410f74f8a）
+
+## 现状基线（已实测）
+
+| 项 | 数值 |
+|---|---|
+| decode（图，prefill eager） | 19.8 tok/s（无图 2.3，8.6x） |
+| prefill（eager 逐 token） | 55–60 tok/s；TTFT 323 字符 6.3 s、3417 字符 59 s |
+| 聚合（quanheng） | C1 12.5 / C8 28.5 / C32 35.4 tok/s |
+
+三个已知限制：prefill 图重放发散、图与 prefix caching 不能共存、310P 无 Triton 导致 decode 仍靠大量小算子。
+
+## 关键调研结论（本次）
+
+1. **AscendC recurrent 算子存在，但只给 910 注册**：
+   `npu_rwkv7_alt_recurrent` 仅在 `csrc/torch_binding.cpp` 的非 310P 分支注册（`ops.def` / `ops.impl`），
+   310P 的 `#ifdef ASCEND_PLATFORM_310P` 注册块里**没有任何 rwkv 算子**。
+   源码本体在 `csrc/attention/rwkv7_alt_recurrent/`（op_host + op_kernel + op_api adapter），kernel 仅 32 行壳，
+   实现位于 `op_kernel/rwkv7_alt_recurrent.h`。
+2. **构建体系支持 310P**：`csrc/CMakeLists.txt` 的 `SOC_VERSION_LIST` 含 `ascend310p`，
+   `CMakeLists.txt` 会定义 `-DASCEND_PLATFORM_310P`；因此 kernel 能被编译进 310P 产物。
+3. **adapter 被 310P 排除**：`rwkv7_alt_recurrent_torch_adpt.h` 的 include 位于
+   `#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS` 内，而该宏只在非 310P 构建时定义（`CMakeLists.txt:189`）。
+   所以要让 310P 用上该算子，需要：把 include 与 adapter 源码纳入 310P 构建，并把 `ops.def/impl` 加进 310P 注册块。
+4. **构建阻塞**：`python setup.py build_ext --inplace`（`SOC_VERSION=ascend310p3`）能跑，
+   108 个目标里到 `[93/108] ChunkGatedDeltaRuleFwdHVllm` 时卡在
+   `ascend_protobuf_build_transformer-pref…`（protobuf 子构建，CPU 近 0%，20+ 分钟无进展）。
+   需要先解决这条构建链（或改用增量/单独目标构建），否则无法验证任何 kernel 改动。
+5. **已有 py3.12 扩展可复用**：9.124 有 `vllm_ascend_C.cpython-312-aarch64-linux-gnu.so`（11 月 11 构建），
+   复制到本机后可 import，但 `_C_ascend` 只暴露 `name`——印证第 1 条（310P 注册块为空）。
+
+## 工作计划（按依赖顺序）
+
+1. **打通 310P 构建**：解决 protobuf 子构建卡死；目标产物 `vllm_ascend_C` 含 `ASCEND_PLATFORM_310P` 定义。
+2. **开放 recurrent 算子到 310P**：adapter 纳入 310P 编译 + 310P 注册块加 `npu_rwkv7_alt_recurrent`；
+   用 `RWKV7_RECURRENT_BACKEND=ascendc` 路由（`rwkv7_config.py` 已有该后端选项）。
+3. **数值验证**：与 `fused_recurrent_rwkv7_ref` 逐 token 参考实现对比（状态与输出，目标 <1e-5 相对误差），
+   再验整模型输出正确性。
+4. **性能验证**：decode 单请求与 quanheng 聚合对比基线；确认是否真正减少算子数/启动开销。
+5. **mix6 / epilogue 等算子**：按同一模式（op_host 定义 + op_kernel 实现 + adapter + 注册）逐步补齐。
+6. **chunked 扫描（matmul 化）**：优先走 AscendC kernel 而非 torch matmul，
+   以绕开 310P fp32 matmul 相对误差 3.7e-4 的精度瓶颈（当前 chunked torch 版会破坏贪心解码）。
+7. **prefill ACL 图**：解决重放发散（图内张量地址稳定 + 检查点恢复），并用桶特化捕获对齐 serving 形状。
+8. **图 + prefix caching 共存**：在 7 的基础上，让 checkpoint 恢复走稳定 buffer。
+
+## 验收标准
+
+- 每个算子都有与参考实现对比的数值测试；
+- 性能提升以 quanheng 数据为准（同一 MAX_TOKENS / 并发档位）；
+- 正确性以真实模型输出抽检 + 现有 e2e 测试为准。
+
+## 进展更新：构建已打通（2026-12-03）
+
+- **构建卡死已解除**：之前停在 `[93/108] ChunkGatedDeltaRuleFwdHVllm`，实测 protobuf 子构建其实已完成；
+  用 `ninja -C csrc/build -j 8` 续跑，**25/25 通过（exit 0）**，随后 `python setup.py build_ext --inplace`
+  也成功（`BUILD2_EXIT=0`）并安装新的 `vllm_ascend_C.cpython-312-…so`。
+  建议以后构建固定用 `-j 8`（之前 `-j 192` 在符号生成阶段互相抢锁，看起来像卡死）。
+- **仍未开放到 310P**：`torch.ops._C_ascend` 依然只有 `name`；且 `csrc/build/binary/ascend310p/gen`
+  只生成了 **20 个** 算子，其中**没有 rwkv7**。下一步要查 `add_op_to_compiled_list` 的实际输出，
+  确认 `rwkv7_alt_recurrent` 为何未进入 310P 的编译清单，再补 310P 注册（`csrc/torch_binding.cpp` 的
+  `#ifdef ASCEND_PLATFORM_310P` 块）与 adapter include。
+- **环境变化**：重启后 NPU 单卡显存显示 **21.5 GB**（重启前 44 GB），服务已按新容量用 `UTIL=0.75` 起在 chip1。
+- **NFS**：`/hikscale` 需要用 `vers=4.1` 挂载（默认版本被服务端拒绝），已放 `/root/mount-hikscale.sh`。
+
+## 进展更新 2：构建打通后的实际障碍（2026-12-03 23:30）
+
+已确认的三层障碍，按顺序：
+
+1. **算子清单被缓存锁死**。`csrc/build/CMakeCache.txt` 与 `prepare_build` 里
+   `ASCEND_OP_NAME` 都是 4 个算子的白名单（`causal_conv1d_v310;recurrent_gated_delta_rule_v310;
+   chunk_fwd_o_vllm;chunk_gated_delta_rule_fwd_h_vllm`），`rwkv7_alt_recurrent` 不在其中。
+   手动 `cmake -DASCEND_OP_NAME="...;rwkv7_alt_recurrent"` 后：
+   - 外层 `COMPILED_OPS` 能更新、op_host/tiling 会编译；
+   - 但 `csrc/build/binary/ascend310p/src/` 仍只生成 4 个 op 目录（`prepare.sh` 在 configure 期
+     通过 `execute_process` 调用，会跳过已存在目录；删掉 src 重配也仍是 4 个），
+     **kernel 二进制始终没生成**。
+2. **torch adapter 只有声明没有实现**。`csrc/attention/rwkv7_alt_recurrent/rwkv7_alt_recurrent_torch_adpt.h`
+   声明了 `vllm_ascend::npu_rwkv7_alt_recurrent`，但**所有分支都没有它的定义**
+   （`git grep` 仅命中头文件与 `torch_binding.cpp`）。要启用必须先写这个 adapter（两段式 aclnn 调用），
+   否则 `ops.impl(..., &func)` 链接不过。
+3. **310P 注册块为空**。`csrc/torch_binding.cpp` 的 `#ifdef ASCEND_PLATFORM_310P` 块里没有任何 rwkv 算子；
+   adapter 头文件的 include 还位于 `#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS`（310P 不定义该宏）内。
+
+**已确认的好消息**：
+- `rwkv7_alt_recurrent` 的 **op_host + tiling 能为 ascend310p 编译通过**（只有 unused-parameter 告警）；
+- 已生成 `csrc/build/impl/dynamic/rwkv7_alt_recurrent.py`（TBE/dynamic 实现），
+  说明可以走"单算子 kernel 构建"路线（`opc`/`msopgen` 直接编 `.o`+json），绕过整包 prepare.sh。
+
+**下一轮具体动作**：
+1. 用单算子路径编译 kernel：对 `csrc/build/binary/ascend310p/src/<op>` 拷入 rwkv7 目录后单独跑 opc；
+   或直接调 `opc` 用 `csrc/attention/rwkv7_alt_recurrent/op_kernel/rwkv7_alt_recurrent.cpp` + tiling 生成 bin；
+2. 写 `rwkv7_alt_recurrent_torch_adpt.cpp`（aclnn 两段式：GetWorkspaceSize / 执行），加进
+   `CMakeLists.txt` 的 `VLLM_ASCEND_SRC` glob；
+3. 在 310P 注册块加 `ops.def/impl`，并把 adapter include 挪出宏；
+4. 重建扩展 → 验证 `torch.ops._C_ascend.npu_rwkv7_alt_recurrent` 存在 → 与参考实现比数值。
+
+## 进展更新 3：单算子 prepare 可跑通，kernel 目标仍是空壳（2026-12-03 23:45）
+
+- 在独立目录 `/mnt/data/build/prep_rwkv7` 只带 `-DASCEND_OP_NAME=rwkv7_alt_recurrent`
+  跑 `cmake -DPREPARE_BUILD=ON` + `make prepare_build`，**成功**生成
+  `attention/rwkv7_alt_recurrent/op_host` 与 `impl/dynamic/rwkv7_alt_recurrent.py`；
+  说明"只编一个算子"的脚手架路径可用。
+- 但该目录的 `make ops_transformer_kernel` 返回 0、`binary/ascend310p/gen` 仍为空——
+  kernel 目标在 PREPARE 模式下是空壳；真正的 kernel 二进制由主构建的 custom-package 流程
+  （`csrc/build/binary/ascend310p/gen`，目前 20 个文件对应 4 个算子）生成。
+- 主构建的 `ASCEND_OP_NAME` 缓存会被后续 `setup.py build_ext` 重置回 4 算子白名单，
+  因此"手动加 rwkv7 再 ninja"的做法不持久。
+
+**下一轮（更直接）**：把 rwkv7 的 op 目录纳入主构建的 custom-package 流程：
+1. 在 `csrc/build/binary/ascend310p/src/` 下补 `rwkv7_alt_recurrent`（可从 scratch 目录拷）；
+2. 重新 configure 主构建并跑 custom-package 的 kernel/package 目标，确认 `gen/` 出现 rwkv7；
+3. 同时写 `rwkv7_alt_recurrent_torch_adpt.cpp` + 310P 注册块，一起编译验证。
+
+## 基线（9.124 quanheng v0.4.2 → QueQiao b742 → 310P :8102）
+
+310P 服务已注册到 9.124 的 QueQiao（模型名 `310p-xk3b-graph`，上游 `http://192.168.9.91:8102/v1`，
+`model_rewrite` 到 `xiaoke5-3b`），配置热加载生效，链路已验证（返回 `中国`）。
+
+用 9.124 的 quanheng 跑基线（`MAX_TOKENS=128`、`REQUESTS_PER_LEVEL=4`、`QUESTIONS_PER_RUN=4`、
+并发 1/4/8/16，走网关）：
+
+| 并发 | 聚合 TPS | TTFT | 错误 |
+|---|---|---|---|
+| C1 | **14.8** | 2225 ms | 0 |
+| C4 | **31.0** | 8562 ms | 0 |
+| C8 | **41.1** | 15039 ms | 0 |
+| C16 | **44.6** | 28701 ms | 0 |
+
+说明：这是当前 `decode ACL graph + eager prefill` 配置的对外基线（比本地 v0.3.12 旧数据略高，
+因为 harness 版本/参数不同）。quanheng 已改为轻量配置以便快速回归；
+原配置备份在 9.124 的 `/root/qh_restore.sh`，需要恢复原 512-token/8 档位时执行它。
+
+### 构建尝试记录（2026-12-04 00:10）
+
+手动跑 `prepare.sh` 想把 `rwkv7_alt_recurrent` 生成进主构建的 `binary/ascend310p/src`，多次尝试：
+- 单算子列表 → `CMake Error: No SOURCES given to target: opgraph_transformer`（opgraph 目标需要其它算子提供源）；
+- 5 算子列表（`::` 分隔，符合 `convert_string` 语义）→ 仍是同一错误；
+- 绝对路径修正后不再报"source dir 不存在"，但 opgraph 空源问题未解。
+
+下一步有两个方向：
+1. 在主构建里保留 4 算子配置，仅把 rwkv7 的 `src` 目录**手工补**进 `binary/ascend310p/src/` 后跑 custom-package 的 kernel 打包目标；
+2. 换到 `quay.io/ascend/vllm-ascend:nightly-main-310p` 容器内构建（该镜像的 CANN/torch_npu 组合已验证能生成 20 个算子），
+   把本仓库挂载进去只编扩展 + 自定义算子。
+
+## 突破：rwkv7 AscendC 算子已能为 310P 打包（2026-12-04 00:25）
+
+**根因**：`csrc/build_aclnn.sh` 按 SoC 硬编码 custom op 列表，ascend310p 分支只有 4 个算子
+（causal_conv1d_v310 / recurrent_gated_delta_rule_v310 / chunk_fwd_o_vllm /
+chunk_gated_delta_rule_fwd_h_vllm）。所以无论怎么改 CMake 缓存，`rwkv7_alt_recurrent` 都不会被编。
+
+加上后 `bash csrc/build_aclnn.sh <repo> ascend310p3` → **ACLNN_BUILD_EXIT=0**，并且：
+- 包内已生成 `op_impl/ai_core/tbe/custom_transformer_impl/ascendc/rwkv7_alt_recurrent/`（kernel 源码 + tiling_data）
+  与 `dynamic/rwkv7_alt_recurrent.py`（TBE 运行时编译）；
+- 已安装到 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/.../ascendc/rwkv7_alt_recurrent`；
+- vendor 库 `libcust_opapi.so` 导出了 **`aclnnRWKV7AltRecurrent`** 与
+  **`aclnnRWKV7AltRecurrentGetWorkspaceSize`**（注意大写 `RWKV7`）。
+
+**下一步（最后一段）**：
+1. 写 `csrc/attention/rwkv7_alt_recurrent/rwkv7_alt_recurrent_torch_adpt.cpp`：用上述两段式 aclnn API 实现
+   `vllm_ascend::npu_rwkv7_alt_recurrent`，并加入扩展的源文件列表；
+2. 在 `csrc/torch_binding.cpp` 的 `#ifdef ASCEND_PLATFORM_310P` 块注册 `ops.def/impl`，
+   同时把 adapter 的 include 移出 `VLLM_ENABLE_ATB_AND_DIRECT_KERNELS`；
+3. 重建扩展 → 验证 `hasattr(torch.ops._C_ascend, "npu_rwkv7_alt_recurrent")`；
+4. 与 `fused_recurrent_rwkv7_ref` 做数值对比（目标 <1e-5），再开 `RWKV7_RECURRENT_BACKEND=ascendc` 测性能。
+
+### 最后一公里：kernel 编译配置未生成（2026-12-04 04:00）
+
+现状：op 已能构建/打包/注册，`torch.ops._C_ascend.npu_rwkv7_alt_recurrent` 可调用，但调用报
+`Config_Error(EZ1013) ... JSON configuration file of operator aclnnRWKV7AltRecurrent_ ... is missing`。
+
+排查结果：
+- 包内 `op_impl/ai_core/tbe/kernel/ascend310p/` 只有 4 个算子（共 10 个 json），无 rwkv7；
+- kernel 参数由 `ascendc_bin_param_build.py` 读 `aic-ascend310p-ops-info.ini` 生成，
+  而 **main ini 只有 1 个算子、exc ini 有 3 个，均无 RWKV7AltRecurrent**；
+- 手动把 `src/rwkv7_alt_recurrent`（CMakeLists + op_kernel + RWKV7AltRecurrent.py）补进
+  `binary/ascend310p/src` 并重配/重编（CFG6/NINJA6 均 0），gen 目录仍无 rwkv7 产物 ——
+  ini 的生成发生在更早阶段（从 op def 扫描），不读 src 目录。
+
+**下一轮方案（两条，按成本排序）**：
+1. 手写 `[RWKV7AltRecurrent]` 的 ini 条目（照 `ChunkFwdOVllm` 的格式，输入/输出名与 dtype 从
+   `rwkv7_alt_recurrent_def.cpp` 抄），然后跑 `ascendc_bin_param_build.py` + `opc` 编译，产出 `.json/.o`
+   并安放到 vendor kernel 目录；
+2. 或找到 ini 生成器（`gen_ops_info.cmake` 上游）往 `OP_INFO_LIST` 里补我们的 op，
+   使其在正常 configure 时被收录。
+
+## 进展更新 4：kernel 参数与 ini 已能生成，opc 仍静默无产物（2026-12-04 14:20）
+
+- 给 `rwkv7_alt_recurrent_def.cpp` 补了 `AICore().AddConfig("ascend310p", aicConfig)`（原先只有 910b/910_93/950，
+  这就是 310P ini 里没有该算子的直接原因）。
+- 手写 ini 条目后，`ascendc_bin_param_build.py` **成功生成**
+  `RWKV7AltRecurrent_de8916..._param.json` 与 `RWKV7AltRecurrent--0.sh`（7 输入 1 可选 2 输出，float32/ND）。
+- `opc` 编译仍不产出 `.json/.o`：脚本里 `--main_func=` 为空（`RWKV7AltRecurrent` → snake 名转换失败），
+  手动改成 `rwkv7_alt_recurrent` 后 opc 只打印 "Opc tool start working now" 便退出、无产物、无报错；
+  设 `ASCEND_CUSTOM_OPP_PATH` 指向 vendored custom_transformer 亦无变化。下一步需从 TBE 侧排查
+  （检查 opc 的 `--input_param` 字段完整性与 impl 发现路径）。
+
+## 附带的可量化结论（quanheng/探针）
+
+- `--max-num-batched-tokens` 从 8192 提到 **16384**：3400 字符 TTFT 从 ~59 s 变成 **90.6 s（更差）**，
+  说明更大的 prefill chunk 在当前 eager 循环下反而更慢。
+- `BATCH=2048` 的对照服务未能起来（引擎初始化失败，原因是显存/配置），待重测。
+
+## 配置扫描结果（9.124 quanheng，MAX_TOKENS=512、10 请求/档、20 问/run）
+
+| 并发 | A: seqs32/32K | **B: seqs64/16K（已上线）** |
+|---|---|---|
+| C1 | 18.3 | 18.1 |
+| C2 | 28.7 | 30.0 |
+| C4 | 44.7 | **45.6** |
+| C8 | 61.4 | **62.8** |
+| C16 | 75.5 | **80.0** |
+| C32 | 94.7 | **97.2** |
+| C64 | （seqs32 上限，未跑） | **110.1** |
+| C128 | — | 105.9 |
+
+结论：`--max-num-seqs 64` 每档都略优、且能覆盖到 C64/C128（110 tok/s 峰值，err=0）。
+**生产已切到 B**：`MAXLEN=16384, SEQS=64, BATCH=8192, UTIL=0.75`，抓图 0.39 GiB，输出正确（`中国`）。
+
+## AscendC 结论（本轮收尾）
+
+- 310P 的 kernel 编译到达 `CompileStage.FATBIN`，因 `kernel_meta/<Op>_0.o` 缺失失败；
+  手动 `opc` 在 310P 上静默退出（build 环境能过 SOC 检查但 CCE 产物为空）。
+- 该算子看上去是按 910 的 AscendC 写的，310P 的 CCE 编译链未产出目标文件；
+  继续推进需要按 310P AscendC 规范改 kernel 或用华为工具链定位，属独立工程。
+- 为避免阻塞构建，已把 `rwkv7_alt_recurrent` 从 `build_aclnn.sh` 的 310P 清单与 def 的
+  `AddConfig("ascend310p")` 回退；**torch 注册保留**（不调用就不影响运行），构建恢复绿色（BUILD9_EXIT=0）。
+
+## 批量 prefill 扫描（跨序列并行，2026-12-05 09:35）
+
+问题：prefill 逐序列循环，Python 迭代数 = ΣTᵢ；并发 prefill 因此串行化，TTFT 随并发线性变差。
+
+做法：等长批（并发请求的常见形状）时把各序列左对齐成 `[T_max, N, H, D]`，一次步进处理所有序列
+（无 mask，断言等长），迭代数从 ΣTᵢ 降到 T_max。**数学与逐 token 完全一致，实测 out/state 逐位相同
+（rel=0.00e+00）**。单层基准：16×64 token → 14.54 s（循环）vs **2.09 s（批量，7x）**。
+实现：`vllm_ascend/models/rwkv7_batched_prefill.py`，在 `_rwkv7_recurrent_scan_varlen` 里按
+host 侧边界检测等长后走快速路径（可用 `RWKV7_BATCHED_PREFILL_LOG=1` 观察命中）。
+
+9.124 quanheng 对比（MAX_TOKENS=512，同一 harness）：
+
+| 并发 | seqs64（无批量） | **批量 prefill** |
+|---|---|---|
+| C1 | 18.1 / 2.2 s | 18.1 / 1.8 s |
+| C4 | 45.6 / 2.7 s | 41.6 / 2.3 s |
+| C8 | 62.8 / 9.9 s | **76.1 / 10.4 s（+21% tps）** |
+| C16 | 80.0 / 21.1 s | 82.8 / 16.6 s |
+| C32 | 97.2 / 56.3 s | **100.5 / 45.6 s** |
+| C64 | **110.1** / 112.5 s | 98.5 / **46.1 s（TTFT −59%）** |
+| C128 | 105.9 / 118.6 s | 100.3 / 196.6 s |
+
+结论：批量 prefill 明显改善中高并发 TTFT（C64 112→46 s），C8 吞吐 +21%；但峰值吞吐略降
+（C64 110→98.5）。生产暂保留 seqs64 配置，批量路径作为可选优化保留并持续调优。
+
+## 批量 prefill 配置组合（2026-12-05 10:35，全部经 9.124 quanheng，512 token 输出）
+
+| 并发 | seqs64 无批量 | 批量+seqs32 | **批量+seqs64（已上线）** |
+|---|---|---|---|
+| C1 | 18.1 | 18.1 | 18.1 |
+| C2 | 30.0 | 28.9 | 31.0 |
+| C4 | 45.6 | 41.6 | **47.7** |
+| C8 | 62.8 | **76.1** | 66.4 |
+| C16 | 80.0 | 82.8 | 80.7 |
+| C32 | 97.2 | **100.5** | 93.6 |
+| C64 | 110.1 | 98.5 | 110.1 |
+| C128 | 105.9 | 100.3 | **112.7（最高峰值）** |
+| C64 TTFT | 112.5 s | **46.1 s** | 99.4 s |
+| C128 TTFT | 118.6 s | 196.6 s | **100.0 s** |
+
+生产已切到「批量 + seqs64」：`MAXLEN=16384, SEQS=64, BATCH=8192, UTIL=0.75`，抽检 `1+1=2` / `中国` 正确。
+
+## 参数敏感性探针（2026-12-05 11:20）
+
+同一探针（C8/C16，512 token 输出，等长短提示）对比：
+
+| 配置 | C8 | C16 |
+|---|---|---|
+| BATCH=4096 | 50.3 tok/s | 81.3 |
+| BATCH=8192（生产） | 51.8 | 81.3 |
+| seqs=128 | 未能启动（卡上残留显存不足，非配置问题） | — |
+
+结论：`max-num-batched-tokens` 在 4K/8K 之间对短提示的 C8/C16 几乎无影响，
+不再作为调优变量。单请求 decode 实测 20.1 tok/s（43 token 响应，TTFT 1.29 s）。
+
+### 不等长批的尝试（负结果，2026-12-05 11:40）
+
+把批量扫描推广到「长度相近但不等长」（max/min ≤ 1.5，尾部步用掩码门控）后：
+- **数值仍然逐位一致**（out/state rel=0.00e+00）；
+- 但**比逐序列循环慢 2.5 倍**（6 序列、96 步：37.8 s vs 15.1 s）——尾部门控每步要
+  做两次全尺寸乘加临时张量，抵消了迭代数减少的收益。
+
+因此默认容差取 **1.0（严格等长）**，保留 `VLLM_ASCEND_RWKV7_BATCHED_PREFILL_MAX_SPREAD`
+供实验；只有等长批（vLLM chunked prefill 调度后常见）才走批量路径。
+
+## 已定位的并发正确性问题（2026-12-05 13:00）
+
+现象：并发请求中**部分回复为空**（`finish_reason=stop`、`completion_tokens=1`，即首 token 就是 EOS）。
+
+复现（生产服务，8 并发、同一 `max_tokens`、prompt 取自 5 条中有重复）：
+```
+[0, 0, 55, 5, 0, 80, 0, 0]   # 5/8 空
+```
+对照：
+- 8 个**互不相同**的 prompt 并发 → 全部正常；
+- 8 个**完全相同**的 prompt 并发 → 全部正常；
+- 串行发送 → 全部正常；
+- 关掉批量 prefill（`..._MAX_SPREAD=0`）→ 仍会出现；
+- 换 `mamba_cache_mode=none` → 仍会出现（且**首轮冷启动**更容易触发，后续轮次干净）。
+
+结论：这是**引擎侧并发/状态槽竞争**的既有问题，与本轮的批量 prefill 改动无关
+（批量路径已默认关闭，问题依旧）。首轮冷批最易触发，建议生产启动后先发一批预热请求。
+进一步排除（全部仍能复现）：eager（`GRAPH=NONE`）、`--no-enable-chunked-prefill`、
+`mamba_cache_mode=none`、关闭批量 prefill。因此与 ACL 图、chunked prefill、状态缓存模式、
+批量扫描都无关，属引擎/采样侧的间歇性问题（同一批请求三种运行中随机出现 0/8 或 5/8 空）。
+后续排查记录：
+- sampler 侧插桩显示 `logits_rows == num_reqs == idx_map_len` 恒成立，**行映射不是原因**；
+- `--max-num-seqs 8`（与并发数相同）仍复现，排除状态槽回绕；
+- 错开 1.2 s 到达与同时到达两种方式都出现过干净批次，失败在「好/坏」之间交替，
+  提示调度路径在两种形态间切换（如单批 prefill vs 分批 prefill + 混合 decode）。
+下一步：在 runner 侧按 step 记录 `num_prefill_tokens / num_decode_tokens / n_seqs`，
+与失败批次对齐，确认是否只有「混合批」会坏。
+
+## 空回复 bug 已定位并修复（2026-12-05 15:45）
+
+**根因**：`_varlen_seq_bounds` 在拿不到 `query_start_loc_cpu` 时会退化成「按总 token 数均分」的
+均匀边界（`total_tokens // n_seq`）。这对等长批成立，但**不等长批会切错序列边界**，
+导致部分序列的 recurrent 状态被算错——表现为该请求的第一个 decode token 就是 EOS（空回复）。
+这解释了为何只有「批内出现多条等长序列」时高概率触发、而长度各异时几乎不触发。
+
+**修复**：非捕获期直接从 `query_start_loc.cpu()` 读真实边界（一次同步，prefill 阶段可忽略）；
+只有 ACL 图捕获期的 dummy 批才使用均匀重建。
+
+**验证**：
+- 复现用例（8 并发、批内多条 53-token 序列）：修复前稳定 5/8 空，修复后 **6/6 批全干净**；
+- 生产（含 ACL 图，抓图 19 s 正常）：同样用例 **5/5 批全干净**；
+- 长度各异的对照批：修复前后都干净。
+
+## 修复后的新基线（9.124 quanheng，512 token 输出，2026-12-05 16:00）
+
+| 并发 | 修复前 | **修复后** |
+|---|---|---|
+| C1 | 18.1 | 18.3 / TTFT 1.66 s |
+| C4 | 45.6 | 43.5 |
+| C8 | 62.8 | **75.4** |
+| C16 | 80.0 | **87.2** |
+| C32 | 97.2 | **104.1** |
+| C64 | 110.1 | **120.0 / TTFT 84.9 s** |
+| C128 | 105.9~112.7 | **121.7 / TTFT 86.5 s** |
+
+峰值 **121.7 tok/s**（历史最高），且 TTFT 全面下降（C64 112.5 s → 84.9 s，C128 118.6 s → 86.5 s）。
+说明此前错误的边界不仅造成空回复，还让部分请求提前结束、拉低了表观吞吐。
+
+## 根因修复后的批量 prefill A/B（2026-12-05 16:45）
+
+边界 bug 修好后重测「批量 prefill」，此前它带来的收益大部分来自 bug 造成的假象：
+
+| 并发 | 逐序列循环（生产） | 批量 prefill |
+|---|---|---|
+| C4 | 43.5 | 48.6 |
+| C8 | **75.4** | 69.2 |
+| C16 | 87.2 | 88.2 |
+| C32 | 104.1 | 101.4 |
+| C64 | **120.0** | 111.4 |
+| C128 | **121.7** | 118.4 |
+
+结论：修复后逐序列循环整体更优（峰值 121.7 vs 118.4），**批量 prefill 保持 opt-in（默认关闭）**，
+代码与 `VLLM_ASCEND_RWKV7_BATCHED_PREFILL_MAX_SPREAD` 开关保留，供后续等长批场景实验。
+
+## 修复后的稳定性 soak（2026-12-05 17:10）
+
+生产服务（decode 图 + eager prefill，16K/64/8192/0.75）在 8 并发混合负载下连续压 15 分钟：
+**440 个请求，空回复 0、错误 0**。此前同一负载约 20% 空回复。
+
+## async scheduling 开启（2026-12-05 18:05）
+
+边界 bug 修好后重新测试「去掉 `--no-async-scheduling`」，服务与 ACL 图均正常（抓图 20 s），
+并发正确性抽检 3 批全干净。
+
+**纯 decode 探针（同机同参数，128 token 输出）**：
+
+| 并发 | async OFF | **async ON** |
+|---|---|---|
+| C1 | 20.5 | **21.4** |
+| C8 | 101.0 | **111.9（+10.8%）** |
+| C16 | 132.2 | **143.6（+8.6%）** |
+| C32 | 164.6 | **175.8（+6.8%）** |
+
+**quanheng 混合负载（512 token）**：C16 90.8（原 87.2 提升），C128 115.7（原 121.7 略降），
+整体在噪声范围内。考虑到真实对话以 decode 为主，**生产保留 async scheduling 开启**。
+
+## seqs=128 不可行（2026-12-05 18:15）
+
+`--max-num-seqs 128` 在 310P 上启动即失败：抓图阶段报
+`Synchronizing the device failed ... stream is captured`（EE1016）。
+128 个并发会触发更多抓图尺寸，其中某条路径做设备同步，与 capture 冲突。
+**64 是可行的上限**，也是当前推荐值。
+
+纯 decode 聚合吞吐（seqs=64，async ON，96 token 输出）：
+C16 **143.9** / C32 **176.3** / C64 **210.1 tok/s**。
+
+## 最终推荐配置（2026-12-05）
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=<chip>
+python -m vllm.entrypoints.openai.api_server \
+  --model /hikscale/models/XiaoKe/Xiaoke-5-3B-2611 --trust-remote-code --tokenizer_mode rwkv \
+  --served-model-name xiaoke5-3b --dtype float16 --generation-config vllm \
+  --max-model-len 16384 --max-num-seqs 64 --max-num-batched-tokens 8192 \
+  --gpu-memory-utilization 0.75 --mamba-cache-mode align \
+  --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}' \
+  --no-enable-prefix-caching            # 与 ACL 图不兼容（状态检查点地址不稳）
+# 环境：VLLM_ASCEND_RWKV7_DISABLE_TRITON=1（310P 无 Triton）、VLLM_USE_V2_MODEL_RUNNER=1
+#       VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0（prefill 图在 310P 上重放不正确）
+#       async scheduling 保持默认开启
+# 关闭：--no-async-scheduling、--no-enable-prefix-caching 之外不要再加限制
+```
+
+实测（9.124 quanheng，512 token 输出）：C16 90.8 / C64 119.4 / C128 115.7 tok/s，峰值 121.7；
+纯 decode C64 210.1 tok/s；单请求 21.4 tok/s；8 并发 15 分钟 soak 0 空 0 错。
+
+## UTIL 敏感性（2026-12-05 18:30）
+
+| 配置 | KV 容量 | C32 decode | C64 decode |
+|---|---|---|---|
+| **UTIL=0.75（生产）** | 2.9 M tokens | **176.9** | **209.7** |
+| UTIL=0.85 | 4.2 M tokens | 173.4 | 206.2 |
+
+更高的显存占比只增加 KV 容量、对吞吐略有害，**保留 0.75**。
+
+## ACL 图捕获尺寸细化（2026-12-05 19:10）
+
+默认捕获尺寸是 `[1,2,4] + range(8,256,8)`，非 8 倍数的并发会被 padding 到下一个尺寸，
+例如 12 并发按 16 抓图，浪费 25% 的算力。显式指定更细的尺寸后（抓图 27 s，16 张图）：
+
+```json
+{"cudagraph_mode": "FULL_AND_PIECEWISE",
+ "cudagraph_capture_sizes": [1,2,3,4,5,6,8,10,12,16,20,24,32,40,48,64]}
+```
+
+**纯 decode 探针（96 token 输出）**：
+
+| 并发 | 默认尺寸 | **细化尺寸** |
+|---|---|---|
+| C5 | 71.2 | **78.7（+10.5%）** |
+| C10 | 90.5 | **120.5（+33%）** |
+| C12 | 108.3 | **129.7（+19.8%）** |
+| C20 | 133.7 | **148.7（+11.2%）** |
+
+**quanheng 复测**：C4 50.0（原 47.8）、C32 **109.3（原 97.7，+12%）**、C128 121.3，
+峰值保持；并发 5/10/12/20 抽检 0 空回复。
+
+这条改动对**真实流量的任意并发**收益最大（quanheng 的档位多为 8 的倍数，只有 C32 受益明显）。
+
+## 310P RWKV7 调优指南（结论汇总，2026-12-05）
+
+### 有效（按收益排序）
+
+| 手段 | 收益 | 说明 |
+|---|---|---|
+| **decode ACL 图** | 单请求 2.3 → 19.8 tok/s（8.6x） | `FULL_AND_PIECEWISE` + MRv2；需 `--no-enable-prefix-caching` |
+| **细化捕获尺寸** | 任意并发 +10~33% | 默认只到 8 的倍数，12 并发会按 16 padding |
+| **async scheduling** | 纯 decode +4~11% | 与 ACL 图兼容（抓图 20–27 s） |
+| **varlen 边界修复** | 正确性（消除 20% 空回复）+ 吞吐 +10% | 均分假设在不等长批上会切错序列 |
+| `--max-num-seqs 64` | 每档略优、覆盖到 C64/C128 | 128 会触发抓图期同步失败，不可行 |
+| `--no-async-scheduling` 去掉 | 见上 | 310P 上可用 |
+
+### 无效或不可行（已实测）
+
+| 手段 | 结果 |
+|---|---|
+| AscendC 自定义算子 | 能编 host/tiling、能注册，但 kernel 在 310P 上编译不出 `kernel_meta/*.o`（FATBIN 失败）；`opc` 在 310P 静默退出 |
+| chunked（matmul 化）扫描 | 精度 3.7e-4~4.8e-4 且比逐 token 循环更慢；310P 的 fp32 `exp/cumsum` 精度本身有限 |
+| 向量单元分块扫描 | 精度无改善、慢 3 倍 |
+| prefill ACL 图 | 该路径依赖 Triton 单扫描（310P 无 Triton）；改用 torch 扫描后抓图 2/8 即失效 |
+| 批量 prefill（跨序列） | 数值逐位一致，但边界修复后整体不如逐序列循环（峰值 118.4 vs 121.7），保持 opt-in |
+| `--max-num-batched-tokens` 4K/16K | 与 8K 无差异（16K 还使长提示 TTFT 变差） |
+| `--gpu-memory-utilization 0.85` | KV 容量 +44%，吞吐略降 |
+| `mamba_cache_mode=none` | 与 `align` 无差异 |
+| Graph + prefix caching 共存 | 状态检查点地址不稳，第二次请求起答案错乱 |
+
+### 推荐配置
+
+见上文「最终推荐配置」小节；补充 `compilation_config.cudagraph_capture_sizes =
+[1,2,3,4,5,6,8,10,12,16,20,24,32,40,48,64]`。
+
+## 最终交付基线（两次完整 quanheng 存档，2026-12-05）
+
+配置：`16K / seqs64 / batch8192 / UTIL0.75 / FULL_AND_PIECEWISE + 细化捕获尺寸 / async ON / 无 prefix cache`
+
+| 并发 | 第 1 次 (tps / TTFT) | 第 2 次 (tps / TTFT) |
+|---|---|---|
+| C1 | 18.4 / 1.68 s | 18.3 / 1.72 s |
+| C2 | 30.2 / 2.18 s | 30.9 / 3.55 s |
+| C4 | 45.8 / 3.92 s | 47.9 / 5.71 s |
+| C8 | 65.1 / 8.81 s | 72.3 / 9.38 s |
+| C16 | 89.9 / 18.2 s | 90.2 / 17.9 s |
+| C32 | 101.4 / 42.3 s | 103.9 / 41.8 s |
+| C64 | **121.9** / 82.2 s | 120.6 / 83.3 s |
+| C128 | 116.9 / 89.8 s | **123.6** / 111.4 s |
+
+两次运行都在 C64/C128 达到 **120–124 tok/s**，低并发档位有 ±5–10% 的运行间波动
+（quanheng 的请求集每次随机），因此报告区间而非单点。
+全程 `err=0`，无空回复。
+
+对比本日优化前（同 harness）：C64 110.1 → 120.6~121.9，C128 105.9 → 116.9~123.6。
+
+## max-num-seqs=96（2026-12-05 21:20）
+
+128 不可行（抓图期同步失败），96 可行（抓图 30 s，捕获尺寸补到 80/96）：
+
+| 并发 | seqs=64（两次存档） | **seqs=96** |
+|---|---|---|
+| C4 | 45.8 / 47.9 | **50.1** |
+| C8 | 65.1 / 72.3 | **73.4** |
+| C16 | 89.9 / 90.2 | 86.7 |
+| C32 | 101.4 / 103.9 | 103.5 |
+| C64 | 121.9 / 120.6 | 120.3 |
+| C128 | 116.9 / 123.6 | 120.1 |
+
+纯 decode：C32 174.5 / C64 208.5 / **C96 219.4 tok/s**（seqs=64 时最高 210.2）。
+
+结论：两者在 quanheng 上基本等价（差异在运行间波动内），但 seqs=96 提供更高的并发上限
+（单批可容纳 96 请求，decode 峰值 219 tok/s），**生产采用 seqs=96**。
+
+## 最终配置的并发 soak（2026-12-05 21:45）
+
+生产最终配置（16K / **seqs96** / batch8192 / UTIL0.75 / FULL_AND_PIECEWISE + 18 个捕获尺寸 / async ON）：
+12 并发混合负载连续 10 分钟 —— **372 个请求，空回复 0，错误 0**。

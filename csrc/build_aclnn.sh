@@ -86,6 +86,9 @@ if [[ "$SOC_VERSION" =~ ^ascend310 ]]; then
         "recurrent_gated_delta_rule_v310"
         "chunk_fwd_o_vllm"
         "chunk_gated_delta_rule_fwd_h_vllm"
+        "rwkv7_alt_recurrent"
+        "rwkv7_chunk_fwd_h"
+        "rwkv7_decode_step_310p"
     )
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend310p"

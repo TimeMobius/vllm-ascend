@@ -13,6 +13,9 @@ from typing import Final
 import torch
 import torch.nn.functional as F
 import vllm.envs as envs_vllm
+from vllm_ascend.models.rwkv7_batched_prefill import (
+    batched_varlen_scan as _batched_varlen_scan,
+)
 from torch import nn
 from transformers.activations import ACT2FN as HF_ACT2FN
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -100,6 +103,14 @@ _RWKV7_TOKEN_SHIFT_FUSED = os.getenv(
 _RWKV7_CONFIG = envs.resolve_rwkv7_config()
 
 logger = init_logger(__name__)
+
+# Batched prefill pays off while the longest scheduled sequence stays within this
+# factor of the shortest; wider spreads fall back to the per-sequence loop. Once
+# the varlen boundary bug was fixed the plain loop measured better across the
+# concurrency sweep (peak 121.7 vs 118.4 tok/s), so the batched path is opt-in.
+_BATCHED_PREFILL_MAX_SPREAD = float(
+    os.environ.get("VLLM_ASCEND_RWKV7_BATCHED_PREFILL_MAX_SPREAD", "0.0")
+)
 
 
 def _log_decode_policy_once(attention: nn.Module) -> None:
@@ -506,6 +517,18 @@ def _varlen_seq_bounds(
             return [int(v) for v in cpu.tolist()]
     except Exception:
         pass
+    # Outside capture the real boundaries are one sync away; prefer them over the
+    # uniform reconstruction, which is only valid for equal-length batches and
+    # silently mis-slices a ragged batch (corrupting the recurrent state).
+    try:
+        capturing = bool(torch.npu.is_current_stream_capturing())
+    except Exception:
+        capturing = False
+    if not capturing:
+        bounds = [int(v) for v in query_start_loc.cpu().tolist()]
+        if len(bounds) - 1 == n_seq:
+            return bounds
+
     if n_seq > 0 and total_tokens % n_seq == 0:
         key = (n_seq, total_tokens)
         cached = _VARLEN_BOUNDS_CACHE.get(key)
@@ -533,6 +556,68 @@ def _rwkv7_recurrent_scan_varlen(
     final_states: list[torch.Tensor] = []
     num_sequences = query_start_loc.numel() - 1
 
+    # Chunked prefill scan (WY transform): replaces the per-token loop / scalar
+    # recurrent kernel for long prompts. Env-gated so the default is unchanged.
+    if (
+        os.environ.get("VLLM_ASCEND_RWKV7_CHUNKED_PREFILL", "0") == "1"
+        and r.device.type == "npu"
+        and r.numel() > 0
+        and int(r.shape[0]) > 64
+    ):
+        chunked_bounds = _varlen_seq_bounds(query_start_loc, seq_bounds_cpu, int(r.shape[0]))
+        if chunked_bounds is not None:
+            from vllm_ascend.models.rwkv7_chunked_prefill import chunked_varlen_scan
+
+            chunk_out, chunk_state = chunked_varlen_scan(
+                r, w, k, v, kk, a, chunked_bounds, initial_state=initial_state
+            )
+            return chunk_out, chunk_state
+
+    # AscendC backend (must precede the single-sequence fast path, otherwise a
+    # lone long prompt never reaches the custom operator). One launch per
+    # sequence; the kernel maps batch*head blocks onto the AI cores.
+    if os.environ.get("VLLM_ASCEND_RWKV7_ASCENDC_DEBUG") == "1":
+        print(
+            "[ASCAN] enter n_seq=%d backend=%s enabled=%s has_op=%s"
+            % (
+                num_sequences,
+                _RWKV7_CONFIG.recurrent_backend,
+                _RWKV7_CONFIG.recurrent_enabled(),
+                hasattr(torch.ops._C_ascend, "npu_rwkv7_alt_recurrent"),
+            ),
+            flush=True,
+        )
+    if (
+        _RWKV7_CONFIG.recurrent_backend.uses_ascendc
+        and _RWKV7_CONFIG.recurrent_enabled()
+        and hasattr(torch.ops._C_ascend, "npu_rwkv7_alt_recurrent")
+    ):
+        ascn_bounds = _varlen_seq_bounds(query_start_loc, seq_bounds_cpu, int(r.shape[0]))
+        if ascn_bounds is not None:
+            ascn_out: list[torch.Tensor] = []
+            ascn_state: list[torch.Tensor] = []
+            for seq_idx in range(num_sequences):
+                start = ascn_bounds[seq_idx]
+                end = ascn_bounds[seq_idx + 1]
+                if end <= start:
+                    continue
+                seq_init = None if initial_state is None else initial_state[seq_idx : seq_idx + 1]
+                if os.environ.get("VLLM_ASCEND_RWKV7_ASCENDC_DEBUG") == "1":
+                    print("[ASCENDC] T=%d H=%d dtype=%s" % (end - start, r.shape[1], r.dtype), flush=True)
+                seq_out, seq_final = torch.ops._C_ascend.npu_rwkv7_alt_recurrent(
+                    r[start:end].unsqueeze(0).contiguous(),
+                    w[start:end].unsqueeze(0).contiguous(),
+                    k[start:end].unsqueeze(0).contiguous(),
+                    v[start:end].unsqueeze(0).contiguous(),
+                    kk[start:end].unsqueeze(0).contiguous(),
+                    a[start:end].unsqueeze(0).contiguous(),
+                    seq_init,
+                )
+                ascn_out.append(seq_out[0])
+                ascn_state.append(seq_final[0])
+            if ascn_out:
+                return torch.cat(ascn_out, dim=0), torch.stack(ascn_state, dim=0)
+
     if num_sequences == 1:
         # Single-sequence fast path: a lone request spans the whole batch, so
         # ``query_start_loc`` is ``[0, T]`` and the per-sequence loop below
@@ -551,27 +636,53 @@ def _rwkv7_recurrent_scan_varlen(
         return seq_output, seq_final_state.unsqueeze(0)
 
     bounds = _varlen_seq_bounds(query_start_loc, seq_bounds_cpu, int(r.shape[0]))
-    for seq_idx in range(num_sequences):
-        if bounds is None:
-            start = int(query_start_loc[seq_idx].item())
-            end = int(query_start_loc[seq_idx + 1].item())
-        else:
-            start = bounds[seq_idx]
-            end = bounds[seq_idx + 1]
-        seq_initial_state = None if initial_state is None else initial_state[seq_idx]
-        seq_output, seq_final_state = _rwkv7_recurrent_scan(
-            r[start:end],
-            w[start:end],
-            k[start:end],
-            v[start:end],
-            kk[start:end],
-            a[start:end],
-            seq_initial_state,
-        )
-        outputs.append(seq_output)
-        final_states.append(seq_final_state)
 
-    return torch.cat(outputs, dim=0), torch.stack(final_states, dim=0)
+    def _run_per_sequence_loop() -> tuple[torch.Tensor, torch.Tensor]:
+        loop_outputs: list[torch.Tensor] = []
+        loop_states: list[torch.Tensor] = []
+        for seq_idx in range(num_sequences):
+            if bounds is None:
+                start = int(query_start_loc[seq_idx].item())
+                end = int(query_start_loc[seq_idx + 1].item())
+            else:
+                start = bounds[seq_idx]
+                end = bounds[seq_idx + 1]
+            seq_initial_state = None if initial_state is None else initial_state[seq_idx]
+            seq_output, seq_final_state = _rwkv7_recurrent_scan(
+                r[start:end], w[start:end], k[start:end],
+                v[start:end], kk[start:end], a[start:end], seq_initial_state,
+            )
+            loop_outputs.append(seq_output)
+            loop_states.append(seq_final_state)
+        return torch.cat(loop_outputs, dim=0), torch.stack(loop_states, dim=0)
+
+    # Equal-length batches (the common concurrent-prefill shape) run one batched
+    # scan: T_max steps instead of sum(T_i), with identical arithmetic per
+    # sequence. Falls back to the per-sequence loop for ragged batches.
+    if bounds is not None and num_sequences > 1:
+        lens = [bounds[i + 1] - bounds[i] for i in range(num_sequences)]
+        if lens and min(lens) > 0 and max(lens) <= min(lens) * _BATCHED_PREFILL_MAX_SPREAD:
+            if os.environ.get("RWKV7_BATCHED_PREFILL_LOG") == "1":
+                print("[BATCHED] n=%d t=%d" % (len(lens), lens[0]), flush=True)
+            if os.environ.get("VLLM_ASCEND_RWKV7_BATCHED_PREFILL_CHECK") == "1":
+                chk_out, chk_state = _batched_varlen_scan(
+                    r, w, k, v, kk, a, bounds, initial_state=initial_state
+                )
+                ref_out, ref_state = _run_per_sequence_loop()
+                print(
+                    "[BATCH-CHECK] n=%d t=%d out_diff=%.3e state_diff=%.3e"
+                    % (
+                        len(lens),
+                        lens[0],
+                        (chk_out.float() - ref_out.float()).abs().max().item(),
+                        (chk_state - ref_state).abs().max().item(),
+                    ),
+                    flush=True,
+                )
+            return _batched_varlen_scan(
+                r, w, k, v, kk, a, bounds, initial_state=initial_state
+            )
+    return _run_per_sequence_loop()
 
 
 def _rwkv7_prefill_recurrent(
@@ -594,7 +705,7 @@ def _rwkv7_prefill_recurrent(
     Triton scan; the pure-torch scan stays as the non-NPU fallback so CPU
     paths keep their reference implementation.
     """
-    if r.device.type != "npu" or r.numel() == 0:
+    if r.device.type != "npu" or r.numel() == 0 or envs.VLLM_ASCEND_RWKV7_DISABLE_TRITON:
         output, final_state = _rwkv7_recurrent_scan_varlen(
             r, w, k, v, kk, a, query_start_loc, initial_state
         )
