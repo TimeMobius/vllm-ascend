@@ -242,3 +242,6 @@ csrc/third_party/
 
 # agent session metadata
 .omo/
+# 310P build artifacts must never be committed
+vllm_ascend/_cann_ops_custom.bak-*/
+*.so.bak-*
