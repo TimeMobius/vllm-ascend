@@ -117,6 +117,24 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_RWKV7_DISABLE_GRAPH_FUSION": lambda: int(
         os.getenv("VLLM_ASCEND_RWKV7_DISABLE_GRAPH_FUSION", "0")
     ),
+    # FFN-only W8A8 for RWKV7 on 310P (probe/experiment). 0 (default): the
+    # stock fp16 path. 1: quantize only ``...ffn.key`` / ``...ffn.value`` to
+    # per-channel int8 weight + per-token dynamic int8 activation. The FFN pair
+    # is ~62% of the per-rank weight bytes streamed per decode step and int8
+    # measures 1.75x faster there at M=1; attention/LoRA stay fp16 because they
+    # are latency bound and measure slower in int8. Falls back to fp16 per-layer
+    # at load time if quantization fails.
+    "VLLM_ASCEND_RWKV7_FFN_W8A8": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_FFN_W8A8", "0")
+    ),
+    # RWKV7 lm_head int8 (per-channel weight + per-token dynamic activation).
+    # 0 (default): fp16 logits GEMM. 1: quantize ``lm_head`` only; with TP=4 each
+    # rank holds 84 MB fp16 / 42 MB int8 of logits weight, all of it streamed
+    # once per decode step. Ignored when ``tie_word_embeddings`` aliases lm_head
+    # to the input embedding table (that table must stay fp16).
+    "VLLM_ASCEND_RWKV7_LMHEAD_W8A8": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_LMHEAD_W8A8", "0")
+    ),
     # Cube layout for unquantized (bf16/fp16) linear weights.
     # 1 (default): weights with both dimensions above 2560 (the FFN pair and
     # lm_head) are stored in FRACTAL_NZ, which is 17% faster than the ND

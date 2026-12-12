@@ -512,6 +512,13 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        # A quantized lm_head has no plain fp16 ``lm_head.weight``: the upstream
+        # ``head_dtype != hidden dtype`` fast path would F.linear() the int8
+        # FRACTAL_NZ weight and fail with a k-axis mismatch. Route those heads
+        # through their quant method instead.
+        quant_method = getattr(lm_head, "quant_method", None)
+        if getattr(quant_method, "requires_lm_head_apply", False):
+            return quant_method.apply(lm_head, hidden_states, bias=embedding_bias)
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(
