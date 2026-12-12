@@ -15,6 +15,8 @@
 #
 # THREE PATHS (pick with env; default = chunked, the delivered path)
 #   chunked   : VLLM_ASCEND_RWKV7_CHUNKED_PREFILL=1            <- delivered
+#   W8A8      : VLLM_ASCEND_RWKV7_FFN_W8A8=1 (default here)    <- delivered
+#               set FFN_W8A8=0 to fall back to fp16 (C1 48.8)
 #   reference : no CHUNKED_PREFILL + RECUR=reference            <- fallback (torch)
 #   scalar    : no CHUNKED_PREFILL + RECUR=ascendc              <- NOT runnable:
 #               the shipped package has a single rwkv7_alt_recurrent kernel whose
@@ -32,6 +34,9 @@
 #   * the scalar AscendC recurrence op is unusable in the shipped package;
 #   * graph capture sizes must stay <= 4; CSCAP=[1,4,8,16] is the tested set;
 #   * never start a service while building/rsyncing _cann_ops_custom;
+#   * report the C8 low mode too: the first run after start-up reads ~274,
+#     later runs 290-291 (bimodal); do not quote only the median;
+#   * leftover vllm processes halve the numbers (233 vs 291) -- verify 0 procs;
 #   * C1 must be measured warm (21 vs 48 artifact); first call of a new shape
 #     pays a 5-15 s TBE JIT.
 # =============================================================================
@@ -73,6 +78,7 @@ sanitize 27
 cd /root || fail "cd /root"
 env NPUS=0,1,2,3 PORT=$PORT MAXLEN=16384 SEQS=$SEQS_N BATCH=$BATCH_N UTIL=$UTIL_N \
     GRAPH=FULL_AND_PIECEWISE MRV2=1 CSCAP='[1,4,8,16]' RECUR=$RECUR_BACKEND \
+    VLLM_ASCEND_RWKV7_FFN_W8A8=${FFN_W8A8:-1} \
     VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0 VLLM_ASCEND_RWKV7_CHUNKED_PREFILL=$CHUNKED \
     EXTRA_ARGS="--no-enable-prefix-caching" \
     setsid bash $B/run.sh > /tmp/xk_chunk/deploy.log 2>&1 < /dev/null &
@@ -101,7 +107,7 @@ t1700, t3400 = float(sys.argv[1]), float(sys.argv[2])
 d = json.load(open("/tmp/xk_chunk/deploy_dec.json"))
 dec = d.get("decode", d)
 c1, c4, c8 = dec["C1"], dec["C4"], dec["C8"]
-base = {"TTFT1700": 1.20, "TTFT3400": 1.91, "C1": 48.06, "C4": 141.9, "C8": 258.1}
+base = {"TTFT1700": 1.14, "TTFT3400": 1.78, "C1": 54.47, "C4": 166.0, "C8": 290.7}
 got = {"TTFT1700": t1700, "TTFT3400": t3400, "C1": c1, "C4": c4, "C8": c8}
 tol = 0.15
 bad = []
