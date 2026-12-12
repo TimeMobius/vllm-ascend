@@ -2595,7 +2595,10 @@ class RWKV7Block(nn.Module, MambaBase):
                             self.kv_cache[0],
                             self.kv_cache[2],
                             decode_slot_ids,
-                            decode_has_init,
+                            # Same reasoning as _get_kv_states: the helper zeroes
+                            # rows without state, so skip the mask pass unless
+                            # the user opted back into it.
+                            None if _STATE_IO_ASSUME_VALID else decode_has_init,
                         ),
                     )
                 out, vf_out, attn_shift, ffn_shift = (
