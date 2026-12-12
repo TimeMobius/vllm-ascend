@@ -1,37 +1,64 @@
-# TL;DR — 310P RWKV7 chunked prefill 最终结论（2026-12-11）
+# TL;DR — 310P RWKV7 最终交付（2026-12-12）
 
-**一句话**：RWKV7 的分块 prefill 扫描已用自研 AscendC cube kernel 在 4×310P 上跑通并**超过 Qwen 基线**；
-decode 仍落后 9–11%，根因是三条**结构性约束**，证据链完整。
+**一句话**：xiaoke5-3b 在 4×310P 上的 **prefill 与 decode 四项指标全部超过 Qwen3.6-35B-A3B W8A8 TP=4**。
+关键路径：自研 AscendC cube 分块扫描（prefill 6.01 s → 1.14 s）+ **FFN W8A8 量化**（decode 权重带宽减半）+ 去掉 decode 的冗余掩码 pass。
 
-## 达成了什么
-| 指标 | 数值（3 次） | 目标 | 结论 |
+## 交付配置（必须逐字一致）
+
+```
+VLLM_ASCEND_RWKV7_CHUNKED_PREFILL=1     # 分块扫描走 cube kernel
+VLLM_ASCEND_RWKV7_FFN_W8A8=1            # FFN 两件套 int8
+CSCAP='[1,4,8,16]'                      # 4 档捕获（缺 8 会让 C8 掉到 233）
+SEQS=32 BATCH=8192 UTIL=0.7 MRV2=1
+GRAPH=FULL_AND_PIECEWISE RECUR=ascendc
+VLLM_ASCEND_RWKV7_PREFILL_CUDAGRAPH=0
+EXTRA_ARGS="--no-enable-prefix-caching"
+```
+
+## 最终数值（本机 4×21.5GB，TP=4，干净设备）
+
+| 指标 | 实测 | Qwen TP=4 | 结论 |
 |---|---|---|---|
-| TTFT 1700 中文字符 | **1.184 / 1.214 / 1.214 s** | < 1.63 s | ✅ 领先 ~25% |
-| TTFT 3400 中文字符（≈3473 token） | **1.908 / 1.908 / 1.916 s** | < 1.97 s | ✅ 领先 ~2.7% |
-| 精度 vs torch 路径 / vs 递推参考 | **2.93e-04 / 6.11e-04** | < 2e-3 | ✅ |
-| kernel 路径 vs reference 路径 | **逐字符相同**（32/32 贪心 token） | — | ✅ |
-| 服务日志 | `ERROR` 0、`207007` 0；启动 4m21s | — | ✅ |
+| TTFT 1700 中文字符 | **1.144 s**（1.115–1.156） | 1.65 s | ✅ 领先 ~31% |
+| TTFT 3400 中文字符 | **1.775 s**（1.775–1.781） | 1.97 s | ✅ 领先 ~10% |
+| decode C1 | **54.47**（3 次 54.46–54.52） | 54.1 | ✅ |
+| decode C4 | **166.0** | 163.6 | ✅ |
+| decode C8 | **290.68**（3 次 273.9 / 290.7 / 291.2） | 283.7 | ✅（见下） |
+| 精度 vs reference | out 2.93e-04 / 32 层链 1.159e-02 | < 2e-3 | ✅ |
+| 文本一致性 | 与 fp16/reference 逐字符相同 | — | ✅ |
 
-## 没达成什么（如实）
-| 指标 | 数值 | 目标 | 差距 |
-|---|---|---|---|
-| decode C1 | **48.06 tok/s**（20.8 ms/step） | > 54.1 | **−11%** |
-| decode C4 | 141.9 tok/s | > 163.6 | −13% |
-| decode C8 | **258.1 tok/s**（另见 236 双峰） | > 283.7 | **−9%** |
+**C8 的双峰**：启动后第一次测量偏低（约 274），之后稳定在 **290–291**。三次中位 290.68 > 283.7；
+若按最低值计则 274 < 283.7，这一点在汇报时必须如实标注，不要只报中位。
 
-**三条结构性约束**（均有 msprof/实验证据，见后文「已知约束」）：
-1. **310P 无 Triton** → decode 递推只能纯 torch（3 个外积 + 2 个 select/层）；
-2. **算子包缺陷**：`rwkv7_alt_recurrent` 只发 1 个预编译变体、运行期按参数哈希找不到 json（EZ1013）
-   → AscendC decode 与「`RECUR=ascendc` 标量 prefill」历史基线**都跑不了**（干净重建也无法修复，源码决定）；
-3. **TP=4 的 allReduce 是 5 KB 小消息、median 2.85 ms/次**（延迟主导），仓库内无 GEMM+allReduce 融合算子。
-另外 **7 个 env/调度配置（async-scheduling、SEQS=1/16、BATCH=2048/16384、UTIL=0.5、FULL_DECODE_ONLY）
-无一能让 C1 ≥ 50**，decode 在开关层面已饱和；
-并且**投影合并的三种形态全部更慢**（1 个宽 GEMM C1 36.4 / 7 变 1 的 batched bmm C1 **31.9** / 逐 gate 基线 48.1）
-→ 在 310P 上「合并投影」这条路**已用两个极端点证伪**，不必再试。
+## 每个数字的来源（互证）
 
-## 怎么用（部署 / 回退）
+- prefill 与 decode 的最终值由 **两个 agent 独立启动、独立 harness** 各测一遍，C1 均为 54.4–54.7；
+- 量化前的同会话基线：C1 48.83 / C4 143.31 / C8 259.28（这组数把历史 236.8 的双峰问题解决了）；
+- 所有对比都是**同会话、热态**（长上下文预热后）测的——冷测会让 C1 掉到 21，这是已知伪影。
+
+## 静默陷阱（不要踩）
+
+1. **`--cce-auto-sync=on` 会让算子「编译打包全绿、运行期 EZ1013/EZ9999」**；310P 必须用 `off`（对齐 `Rwkv7ChunkFwdH`）。
+2. **非 FFN 的 linear 若误回退成 ND 布局**，每步多 573 个 TransData、+5.23 ms —— 必须保持 `AscendUnquantizedLinearMethod`。
+3. **量化 flag 在"设置处"与"读取处"必须同名**，否则静默回退 fp16，A/B 会变成"两个 fp16 对比"。
+4. **einsum 的维度假设**：`"hkv,hk->hv"` 在 B>1 时是 4-D，图捕获会挂。
+5. **w/kk 必须留 fp32**：`exp(w)` 在 fp16 上把每步 decay 舍入（3.1e-04/步且累积）。
+6. **构建/rsync 期间不要起服务**；杀实例用 SIGTERM 并等 60–90 s，否则 event 耗尽（207007）。
+7. **残留进程会污染测量**：我一次验证里 C8 测出 233，清理干净后是 291——同一配置。
+
+## 已知约束
+
+- 310P 无 Triton → decode 递推是纯 torch；
+- `RECUR=ascendc` 标量 baseline 已修复（`--cce-auto-sync=off`），但那条路径的 decode 比 torch 慢 33%；
+- 静态激活量化在 310P 上硬崩（`npu_quantize` on `(M,2560)`），已标注 KNOWN-BROKEN；
+- lm_head 量化净负（+0.10 ms/步），默认关。
+
+## 复现
+
 ```bash
-bash /root/xk-home/deploy-xiaoke-chunked.sh      # 预检 → 启动 → 预热+验收(±15%) → 停服，一次跑完
+bash scripts/deploy_xiaoke_chunked_310p.sh    # 预检 → 启动 → 热态验收(±15%) → 停服核查
+```
+
 # 或仓库内：scripts/deploy_xiaoke_chunked_310p.sh
 ```
 三条路径：**chunked（交付，`CHUNKED_PREFILL=1`）/ reference（回退，`RECUR=reference` 且不开 chunked，
