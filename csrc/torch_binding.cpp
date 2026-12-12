@@ -56,6 +56,8 @@
 #include "attention/kda_layout_swap12/kda_layout_swap12_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
 #include "attention/rwkv7_alt_recurrent/rwkv7_alt_recurrent_torch_adpt.h"
+#include "attention/rwkv7_decode_step_310p/rwkv7_decode_step_310p_torch_adpt.h"
+#include "moe/rwkv7_chunk_fwd_h/rwkv7_chunk_fwd_h_torch_adpt.h"
 #include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/sparse_attention_score/sparse_attention_score_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
@@ -2903,6 +2905,23 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                         Tensor? initial_state=None) -> (Tensor out, Tensor final_state)");
     ops.impl("npu_rwkv7_alt_recurrent", torch::kPrivateUse1,
              &vllm_ascend::npu_rwkv7_alt_recurrent);
+    // RWKV7 decode single-step recurrence: state update + output projection in one
+    // launch (replaces ~15 small aclnn ops per layer in the torch fallback).
+    ops.def(
+        "npu_rwkv7_decode_step_310p(Tensor r, "
+        "                           Tensor w, "
+        "                           Tensor k, "
+        "                           Tensor v, "
+        "                           Tensor kk, "
+        "                           Tensor a, "
+        "                           Tensor? initial_state=None) -> (Tensor out, Tensor final_state)");
+    ops.impl("npu_rwkv7_decode_step_310p", torch::kPrivateUse1,
+             &vllm_ascend::npu_rwkv7_decode_step_310p);
+    ops.def(
+        "npu_rwkv7_chunk_fwd_h(Tensor k, Tensor w, Tensor u, Tensor? g=None, Tensor? gk=None, "
+        "Tensor? initial_state=None, bool output_final_state=True, int chunk_size=16) "
+        "-> (Tensor h, Tensor v_new, Tensor final_state)");
+    ops.impl("npu_rwkv7_chunk_fwd_h", torch::kPrivateUse1, &vllm_ascend::npu_rwkv7_chunk_fwd_h);
     ops.def(
         "npu_causal_conv1d_310(Tensor x, "
         "                         Tensor weight, "
