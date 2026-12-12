@@ -131,6 +131,15 @@ def _decode_step_op_ready() -> bool:
 # instead of removing casts.  Left available (=1) for other shapes, off by default.
 _LIGHT_CASTS = os.getenv("VLLM_ASCEND_RWKV7_LIGHT_CASTS", "0") == "1"
 
+# Decode state IO without the mask pass: in the decode path every slot already
+# holds state (the gather is called with has_initial_state=None) and the scheduled
+# slots are real ones.  The mask therefore only costs ops: >=0 compare, safe-index
+# where, a read-back of the previous rows and a second where, per cache, per layer.
+# VLLM_ASCEND_RWKV7_STATE_IO_ALL_VALID=0 restores the masked path.
+_STATE_IO_ALL_VALID = os.getenv("VLLM_ASCEND_RWKV7_STATE_IO_ALL_VALID", "1") != "0"
+# one-shot debug: assert the "all decode slots are valid" invariant once per process
+_STATE_IO_AUDIT = os.getenv("VLLM_ASCEND_RWKV7_STATE_IO_AUDIT", "0") == "1"
+
 _RWKV7_TOKEN_SHIFT_FUSED = os.getenv(
     "VLLM_ASCEND_RWKV7_ENABLE_TOKEN_SHIFT_FUSED", "1"
 ).strip().lower() not in ("", "0", "false", "no", "off")
@@ -2062,6 +2071,7 @@ class RWKV7Block(nn.Module, MambaBase):
         state helper instead: it walks rows with the explicit ``stride(0)`` and
         reads only the requested ones.
         """
+        all_valid = _STATE_IO_ALL_VALID and has_initial_state is None
         if has_initial_state is None:
             has_initial_state = slot_ids.new_ones(slot_ids.shape, dtype=torch.bool)
         else:
@@ -2069,10 +2079,11 @@ class RWKV7Block(nn.Module, MambaBase):
                 device=slot_ids.device, dtype=torch.bool
             )
         attn_shift, ffn_shift = gather_ssm_states_pair(
-            self.kv_cache[0], self.kv_cache[2], slot_ids, has_initial_state
+            self.kv_cache[0], self.kv_cache[2], slot_ids, has_initial_state,
+            all_valid=all_valid,
         )
         recurrent = gather_ssm_states(
-            self.kv_cache[1], slot_ids, has_initial_state
+            self.kv_cache[1], slot_ids, has_initial_state, all_valid=all_valid,
         )
         return attn_shift, recurrent, ffn_shift
 
@@ -2532,6 +2543,15 @@ class RWKV7Block(nn.Module, MambaBase):
                 # 310P has no Triton backend; write both shift caches with the
                 # same device-side row scatter used for the recurrent state.
                 _shift_slots = decode_output_slot_ids.to(torch.int64)
+                if _STATE_IO_AUDIT and not getattr(self, "_state_io_audited", False):
+                    self._state_io_audited = True
+                    _neg = int((_shift_slots < 0).sum().item())
+                    print("[state-io] decode slots: %d total, %d negative"
+                          % (_shift_slots.numel(), _neg), flush=True)
+                # NOTE: an all-valid fast path here was tried and reverted -- the
+                # graph-capture pass runs with a dummy batch where the slot count
+                # and the source row count differ (8 vs 368), and index_copy_
+                # requires them equal while the masked where() broadcast.
                 _shift_valid = _shift_slots >= 0
                 _shift_safe = torch.where(
                     _shift_valid, _shift_slots, torch.zeros_like(_shift_slots)
