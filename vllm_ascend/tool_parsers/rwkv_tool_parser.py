@@ -6,12 +6,12 @@ from collections.abc import Sequence
 from typing import Any
 
 from openai.types.responses import ToolChoiceFunction
-from vllm.entrypoints.chat_utils import make_tool_call_id
+from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
 )
-from vllm.entrypoints.openai.engine.protocol import (
+from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
     DeltaToolCall,

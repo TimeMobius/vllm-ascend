@@ -113,6 +113,15 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Smallest buffer (bytes) that may use real NPU UVA when
+    # PYTORCH_NPU_ALLOC_CONF enables ``pinned_mem_register:True``. Ascend kernels
+    # reach UVA host memory only with block-wide accesses: a scalar access or an
+    # atomic to host memory faults the AI core and can hang the device, and the
+    # sampler reads per-request state one element at a time. Buffers below this
+    # floor therefore stay device-resident, while the large cold all-token-id
+    # table is mapped and its device footprint reclaimed. Default: 268435456
+    # (256 MiB). Valid range: >= 0; 0 maps every buffer (unsafe for sampling).
+    "VLLM_ASCEND_UVA_MIN_BYTES": lambda: int(os.getenv("VLLM_ASCEND_UVA_MIN_BYTES", 256 * 1024 * 1024)),
     # Deployment-facing RWKV7 policy preset. One of: reference, auto,
     # throughput. Expands to a default recurrent backend plus per-operator
     # Triton modes; see vllm_ascend/rwkv7_config.py for the exact hierarchy.
@@ -138,6 +147,34 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_RWKV7_DISABLE_GRAPH_FUSION": lambda: int(
         os.getenv("VLLM_ASCEND_RWKV7_DISABLE_GRAPH_FUSION", "0")
     ),
+    # FFN-only W8A8 for RWKV7 on 310P (probe/experiment). 0 (default): the
+    # stock fp16 path. 1: quantize only ``...ffn.key`` / ``...ffn.value`` to
+    # per-channel int8 weight + per-token dynamic int8 activation. The FFN pair
+    # is ~62% of the per-rank weight bytes streamed per decode step and int8
+    # measures 1.75x faster there at M=1; attention/LoRA stay fp16 because they
+    # are latency bound and measure slower in int8. Falls back to fp16 per-layer
+    # at load time if quantization fails.
+    "VLLM_ASCEND_RWKV7_FFN_W8A8": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_FFN_W8A8", "0")
+    ),
+    # RWKV7 chunked prefill: the WY transform stays in torch while the
+    # inter-chunk state recursion runs in the AscendC ``Rwkv7ChunkFwdH`` kernel.
+    # 1: use the chunked path on 310P; 0 (default): the per-token torch loop or
+    # the scalar recurrent kernel, i.e. the pre-chunked behaviour.
+    "VLLM_ASCEND_RWKV7_CHUNKED_PREFILL": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_CHUNKED_PREFILL", "0")
+    ),
+    # RWKV7 scalar AscendC recurrent kernel scope: 1 (default) only replaces the
+    # prefill scan; 0 also replaces the decode step, which measured 33% slower
+    # than the torch composition on 310P and is therefore not recommended.
+    "VLLM_ASCEND_RWKV7_ASCENDC_PREFILL_ONLY": lambda: int(
+        os.getenv("VLLM_ASCEND_RWKV7_ASCENDC_PREFILL_ONLY", "1")
+    ),
+    # RWKV7 lm_head int8 (per-channel weight + per-token dynamic activation).
+    # 0 (default): fp16 logits GEMM. 1: quantize ``lm_head`` only; with TP=4 each
+    # rank holds 84 MB fp16 / 42 MB int8 of logits weight, all of it streamed
+    # once per decode step. Ignored when ``tie_word_embeddings`` aliases lm_head
+    # to the input embedding table (that table must stay fp16).
     # Cube layout for unquantized (bf16/fp16) linear weights.
     # 1 (default): weights with both dimensions above 2560 (the FFN pair and
     # lm_head) are stored in FRACTAL_NZ, which is 17% faster than the ND
