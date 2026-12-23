@@ -26,6 +26,7 @@ struct alignas(8) RWKV7AltTilingData {
     uint32_t numHeads;
     uint32_t headDim;
     uint32_t hasInitialState;  // 1 if initialState is provided, 0 otherwise
+    uint32_t vSplits;          // value-dimension blocks per (batch, head): 1, 2 or 4
 };
 #pragma pack(pop)
 

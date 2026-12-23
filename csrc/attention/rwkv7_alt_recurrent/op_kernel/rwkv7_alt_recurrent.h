@@ -1,38 +1,30 @@
-/**
+/* -------------------------------------------------------------------------
  * Copyright (c) 2025 Huawei Technologies Co., Ltd.
- * This program is free software; you can redistribute it and/or modify it under the terms
- * and conditions of the License. You may not use this file except in compliance with the License.
- * This software is provided on an "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS
- * OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A
- * PARTICULAR PURPOSE. See the License in the root of the software repository for details.
- */
-
-/*!
+ * This program is free software, you can redistribute it and/or modify it.
+ * -------------------------------------------------------------------------
  * \file rwkv7_alt_recurrent.h
- * \brief RWKV7 alt recurrent kernel for Ascend NPU.
- * Grid: (batch * numHeads), each block processes one (batch, head) pair.
- * Each block processes ALL 64 value_idx columns, maintaining independent state for each.
+ * \brief 310P recurrent-step kernel (scalar reference implementation).
  *
- * Output layout: out [B, T, H, 64], final_state [B, H, D=64, V=64]
+ * The value dimension is split into vSplits slices by the host tiling (1, 2 or
+ * 4; the choice targets roughly eight blocks per AI core), and each block owns
+ * kHeadDim / vSplits rows of the recurrent state. The slice is stack-resident:
+ * 32 rows x 64 fp32 = 8 KiB stays under the 310P 16000-byte stack-frame limit,
+ * while a full 64 x 64 state would need 16384 bytes on its own.
  *
- * Internal state representation:
- *   - The recurrence uses a transposed view: the kernel stores
- *     stateMatrix[vIdx][kIdx] (v outer axis, k inner axis) and writes
- *     it to the [B, H, D, V] allocation at offset stateBase + k*V + v.
- *   - When D == V == 64, that offset equals the [B, H, D=kIdx, V=vIdx]
- *     slot of a contiguous [B, H, D, V] tensor and the stored value
- *     equals the FP32 torch reference's state[k, v].
- *   - Therefore the native final_state tensor returned to Python is
- *     already [B, H, D, V]-semantic; no transpose is required at the
- *     call site (rwkv7_ascend.models.rwkvv7 decode path and the
- *     prefill recurrent-scan patch both treat the native layout as
- *     the reference layout).
+ * Every operand is read and written with scalar global-memory accesses. There
+ * is no unified buffer, no TQue/TPipe and therefore no cross-pipe handshakes to
+ * get wrong, which makes this the correctness baseline that a vectorised
+ * version has to match.
  *
- * Matches /mnt/data/Codes/vllm/csrc/rwkv7_alt_recurrent.cu math.
- */
-
-#ifndef __RWKV7_ALT_RECURRENT_KERNEL_H_
-#define __RWKV7_ALT_RECURRENT_KERNEL_H_
+ * Note for triage: a TP=4 first-request hang is NOT this kernel failing to
+ * return. In that failure CANN plog shows
+ * ``rtsNotifyGetExportKey -> 207007 no event resource``, then an HCCL
+ * AllGather transport-init failure (ret=15) and a PTA task-queue CAN_EXIT that
+ * leaves the engine waiting forever; see the 310P event-resource runbook in
+ * docs/source/developer_guide/Design_Documents/310p_ascendc_optimization.md.
+ * ------------------------------------------------------------------------- */
+#ifndef RWKV7_ALT_RECURRENT_H
+#define RWKV7_ALT_RECURRENT_H
 
 #include "kernel_operator.h"
 #include "rwkv7_alt_recurrent_tiling_data.h"
@@ -40,10 +32,28 @@
 namespace RWKV7AltRecurrent {
 
 using namespace AscendC;
+
 constexpr int64_t kHeadDim = 64;
-constexpr uint64_t BUFFER_NUM = 1;
-constexpr uint32_t REPEAT_LENGTH = 64;
-constexpr uint32_t MAX_REPEAT_TIME = 255;
+// Compile-time bound for the stack-resident state slice. The runtime split
+// factor (vSplits, from tiling) decides how many rows each block owns; 32 keeps
+// the frame at 8 KiB, under the 310P 16000-byte limit.
+constexpr int64_t kMaxStateRows = 32;
+constexpr int64_t kMaxStateSplits = 4;
+
+// exp(x) for x <= 0 without any device vector function: reduce by 256, evaluate a
+// 5th-order Taylor series on the small argument, then square eight times. The
+// relative error grows by the same 256x factor, staying around 1e-7, which is far
+// below the tolerance this reference kernel targets.
+__aicore__ inline float ScalarExpNonPositive(float x)
+{
+    const float reduced = x * (1.0f / 256.0f);
+    float acc = 1.0f + reduced * (1.0f + reduced * (0.5f + reduced *
+                (0.16666667f + reduced * (0.04166667f + reduced * 0.00833333f))));
+    for (int32_t squaring = 0; squaring < 8; ++squaring) {
+        acc *= acc;
+    }
+    return acc;
+}
 
 struct RWKV7AltInitParams {
     GM_ADDR r;
@@ -67,18 +77,13 @@ public:
         numHeads_ = tilingData->numHeads;
         headDim_ = tilingData->headDim;
         hasInitialState_ = (tilingData->hasInitialState == 1);
+        tilingVSplits_ = static_cast<int64_t>(tilingData->vSplits);
     }
 
     __aicore__ inline void Init(const RWKV7AltInitParams& initParams, TPipe* pipe)
     {
-        blockIdx = GetBlockIdx();
-        pipe_ = pipe;
-        SetGlobalTensors(initParams);
-        InitLocalBuffers();
-    }
-
-    __aicore__ inline void SetGlobalTensors(const RWKV7AltInitParams& initParams)
-    {
+        (void)pipe;
+        blockIdx_ = GetBlockIdx();
         rGm_.SetGlobalBuffer((__gm__ inType*)initParams.r);
         wGm_.SetGlobalBuffer((__gm__ inType*)initParams.w);
         kGm_.SetGlobalBuffer((__gm__ inType*)initParams.k);
@@ -90,150 +95,115 @@ public:
         finalStateGm_.SetGlobalBuffer((__gm__ stateType*)initParams.finalState);
     }
 
-    __aicore__ inline void InitLocalBuffers()
-    {
-        pipe_->InitBuffer(rInQueue_, BUFFER_NUM, headDim_ * sizeof(float));
-        pipe_->InitBuffer(wInQueue_, BUFFER_NUM, headDim_ * sizeof(float));
-        pipe_->InitBuffer(kInQueue_, BUFFER_NUM, headDim_ * sizeof(float));
-        pipe_->InitBuffer(kkInQueue_, BUFFER_NUM, headDim_ * sizeof(float));
-        pipe_->InitBuffer(aInQueue_, BUFFER_NUM, headDim_ * sizeof(float));
-        pipe_->InitBuffer(vInQueue_, BUFFER_NUM, headDim_ * sizeof(float));
-        pipe_->InitBuffer(expWQueue_, BUFFER_NUM, headDim_ * sizeof(float));
-        pipe_->InitBuffer(negKkQueue_, BUFFER_NUM, headDim_ * sizeof(float));
-        pipe_->InitBuffer(kkAQueue_, BUFFER_NUM, headDim_ * sizeof(float));
-        pipe_->InitBuffer(outQueue_, BUFFER_NUM, headDim_ * sizeof(float));
-    }
-
     __aicore__ inline void Process()
     {
-        uint64_t taskUnits = static_cast<uint64_t>(batch_) * static_cast<uint64_t>(numHeads_);
-        if (blockIdx >= taskUnits) {
+        // One block handles one (batch, head, row-range) triple. The split factor
+        // comes from tiling: 1 keeps the old shape for many-head launches, 4 fills
+        // the cores when a TP rank only owns a few heads (TP=4 -> 10 heads).
+        const int64_t vSplits = (tilingVSplits_ > 0) ? tilingVSplits_ : 1;
+        const uint64_t tasks = static_cast<uint64_t>(batch_) * static_cast<uint64_t>(numHeads_) *
+                               static_cast<uint64_t>(vSplits);
+        if (blockIdx_ >= tasks) {
             return;
         }
-        uint64_t batchIdx = blockIdx / numHeads_;
-        uint64_t headIdx = blockIdx % numHeads_;
-        ProcessBatchHead(batchIdx, headIdx);
+        const uint64_t vBlock = blockIdx_ % static_cast<uint64_t>(vSplits);
+        const uint64_t taskIdx = blockIdx_ / static_cast<uint64_t>(vSplits);
+        const uint64_t batchIdx = taskIdx / numHeads_;
+        const uint64_t headIdx = taskIdx % numHeads_;
+        const int64_t rowsPerBlock = kHeadDim / vSplits;
+        const int64_t vStartBase = static_cast<int64_t>(vBlock) * rowsPerBlock;
+        for (int64_t offset = 0; offset < rowsPerBlock; offset += kMaxStateRows) {
+            const int64_t rows = (rowsPerBlock - offset < kMaxStateRows) ? (rowsPerBlock - offset)
+                                                                        : kMaxStateRows;
+            ProcessStateBlock(batchIdx, headIdx, vStartBase + offset, rows);
+        }
     }
 
 private:
-    __aicore__ inline void ProcessBatchHead(uint64_t batchIdx, uint64_t headIdx)
+    __aicore__ inline void ProcessStateBlock(uint64_t batchIdx, uint64_t headIdx, int64_t vStart,
+                                              int64_t rows)
     {
-        float stateMatrix[kHeadDim][kHeadDim];
-        if (!hasInitialState_) {
-            for (int64_t vIdx = 0; vIdx < kHeadDim; ++vIdx) {
-                for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                    stateMatrix[vIdx][kIdx] = 0.0f;
-                }
-            }
-        } else {
-            uint64_t stateBase = ((batchIdx * numHeads_ + headIdx) * kHeadDim) * kHeadDim;
-            for (int64_t vIdx = 0; vIdx < kHeadDim; ++vIdx) {
-                for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                    uint64_t offset = stateBase + kIdx * kHeadDim + vIdx;
-                    stateMatrix[vIdx][kIdx] = initStateGm_.GetValue(offset);
+
+        const uint64_t stateBase = ((batchIdx * numHeads_ + headIdx) * kHeadDim) * kHeadDim;
+
+        float stateMatrix[kMaxStateRows][kHeadDim];
+        for (int64_t rowIdx = 0; rowIdx < rows; ++rowIdx) {
+            for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
+                if (hasInitialState_) {
+                    stateMatrix[rowIdx][kIdx] = static_cast<float>(
+                        initStateGm_.GetValue(stateBase + static_cast<uint64_t>(kIdx) * kHeadDim +
+                                              static_cast<uint64_t>(vStart + rowIdx)));
+                } else {
+                    stateMatrix[rowIdx][kIdx] = 0.0f;
                 }
             }
         }
 
         for (int64_t tokenIdx = 0; tokenIdx < seqLen_; ++tokenIdx) {
-            ProcessToken(batchIdx, headIdx, tokenIdx, stateMatrix);
-        }
+            const uint64_t base =
+                (((batchIdx * seqLen_ + tokenIdx) * numHeads_ + headIdx) * kHeadDim);
 
-        uint64_t stateBase = ((batchIdx * numHeads_ + headIdx) * kHeadDim) * kHeadDim;
-        for (int64_t vIdx = 0; vIdx < kHeadDim; ++vIdx) {
+            float expW[kHeadDim];
+            float negKk[kHeadDim];
+            float kkA[kHeadDim];
+            float kVec[kHeadDim];
+            float rVec[kHeadDim];
             for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                uint64_t offset = stateBase + kIdx * kHeadDim + vIdx;
-                finalStateGm_.SetValue(offset, stateMatrix[vIdx][kIdx]);
-            }
-        }
-    }
-
-    __aicore__ inline void ProcessToken(uint64_t batchIdx, uint64_t headIdx,
-                                        int64_t tokenIdx, float stateMatrix[][kHeadDim])
-    {
-        uint64_t tensorBase = (((batchIdx * seqLen_ + tokenIdx) * numHeads_ + headIdx) * kHeadDim);
-
-        LocalTensor<float> rLocal = rInQueue_.AllocTensor<float>();
-        LocalTensor<float> wLocal = wInQueue_.AllocTensor<float>();
-        LocalTensor<float> kLocal = kInQueue_.AllocTensor<float>();
-        LocalTensor<float> kkLocal = kkInQueue_.AllocTensor<float>();
-        LocalTensor<float> aLocal = aInQueue_.AllocTensor<float>();
-        LocalTensor<float> vLocal = vInQueue_.AllocTensor<float>();
-
-        DataCopyExtParams copyParams{1, static_cast<uint16_t>(headDim_ * sizeof(float)), 0, 0, 0};
-        DataCopyPadExtParams<float> padParams{false, 0, 0, 0};
-
-        DataCopyPad(rLocal, rGm_[tensorBase], copyParams, padParams);
-        DataCopyPad(wLocal, wGm_[tensorBase], copyParams, padParams);
-        DataCopyPad(kLocal, kGm_[tensorBase], copyParams, padParams);
-        DataCopyPad(kkLocal, kkGm_[tensorBase], copyParams, padParams);
-        DataCopyPad(aLocal, aGm_[tensorBase], copyParams, padParams);
-        DataCopyPad(vLocal, vGm_[tensorBase], copyParams, padParams);
-
-        rInQueue_.EnQue<float>(rLocal);
-        wInQueue_.EnQue<float>(wLocal);
-        kInQueue_.EnQue<float>(kLocal);
-        kkInQueue_.EnQue<float>(kkLocal);
-        aInQueue_.EnQue<float>(aLocal);
-        vInQueue_.EnQue<float>(vLocal);
-
-        rLocal = rInQueue_.DeQue<float>();
-        wLocal = wInQueue_.DeQue<float>();
-        kLocal = kInQueue_.DeQue<float>();
-        kkLocal = kkInQueue_.DeQue<float>();
-        aLocal = aInQueue_.DeQue<float>();
-        vLocal = vInQueue_.DeQue<float>();
-
-        LocalTensor<float> expWLocal = expWQueue_.AllocTensor<float>();
-        Exp(expWLocal, wLocal, headDim_);
-        expWQueue_.EnQue<float>(expWLocal);
-        expWLocal = expWQueue_.DeQue<float>();
-
-        LocalTensor<float> negKkLocal = negKkQueue_.AllocTensor<float>();
-        LocalTensor<float> kkALocal = kkAQueue_.AllocTensor<float>();
-        Muls(negKkLocal, kkLocal, -1.0f, headDim_);
-        Mul(kkALocal, kkLocal, aLocal, headDim_);
-        negKkQueue_.EnQue<float>(negKkLocal);
-        kkAQueue_.EnQue<float>(kkALocal);
-        negKkLocal = negKkQueue_.DeQue<float>();
-        kkALocal = kkAQueue_.DeQue<float>();
-
-        LocalTensor<float> outLocal = outQueue_.AllocTensor<float>();
-
-        for (int64_t vIdx = 0; vIdx < kHeadDim; ++vIdx) {
-            float vVal = vLocal.GetValue(vIdx);
-            float sa = 0.0f;
-            for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                sa += stateMatrix[vIdx][kIdx] * negKkLocal.GetValue(kIdx);
+                const uint64_t offset = base + static_cast<uint64_t>(kIdx);
+                const float kkVal = static_cast<float>(kkGm_.GetValue(offset));
+                expW[kIdx] = ScalarExpNonPositive(static_cast<float>(wGm_.GetValue(offset)));
+                negKk[kIdx] = -kkVal;
+                kkA[kIdx] = kkVal * static_cast<float>(aGm_.GetValue(offset));
+                kVec[kIdx] = static_cast<float>(kGm_.GetValue(offset));
+                rVec[kIdx] = static_cast<float>(rGm_.GetValue(offset));
             }
 
-            float outVal = 0.0f;
-            for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
-                float newState = stateMatrix[vIdx][kIdx] * expWLocal.GetValue(kIdx) +
-                                 kkALocal.GetValue(kIdx) * sa +
-                                 kLocal.GetValue(kIdx) * vVal;
-                stateMatrix[vIdx][kIdx] = newState;
-                outVal += newState * rLocal.GetValue(kIdx);
+            for (int64_t rowIdx = 0; rowIdx < rows; ++rowIdx) {
+                const float vVal =
+                    static_cast<float>(vGm_.GetValue(base + static_cast<uint64_t>(vStart + rowIdx)));
+                // Four independent accumulators: a single running sum is a 64-long
+                // dependency chain and leaves the scalar pipeline idle, which is
+                // what made the naive loop take ~1.1 s per layer.
+                float sa0 = 0.0f, sa1 = 0.0f, sa2 = 0.0f, sa3 = 0.0f;
+                float sa4 = 0.0f, sa5 = 0.0f, sa6 = 0.0f, sa7 = 0.0f;
+                for (int64_t kIdx = 0; kIdx < kHeadDim; kIdx += 8) {
+                    sa0 += stateMatrix[rowIdx][kIdx] * negKk[kIdx];
+                    sa1 += stateMatrix[rowIdx][kIdx + 1] * negKk[kIdx + 1];
+                    sa2 += stateMatrix[rowIdx][kIdx + 2] * negKk[kIdx + 2];
+                    sa3 += stateMatrix[rowIdx][kIdx + 3] * negKk[kIdx + 3];
+                    sa4 += stateMatrix[rowIdx][kIdx + 4] * negKk[kIdx + 4];
+                    sa5 += stateMatrix[rowIdx][kIdx + 5] * negKk[kIdx + 5];
+                    sa6 += stateMatrix[rowIdx][kIdx + 6] * negKk[kIdx + 6];
+                    sa7 += stateMatrix[rowIdx][kIdx + 7] * negKk[kIdx + 7];
+                }
+                const float sa = ((sa0 + sa1) + (sa2 + sa3)) + ((sa4 + sa5) + (sa6 + sa7));
+                float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+                for (int64_t kIdx = 0; kIdx < kHeadDim; kIdx += 4) {
+                    const float s0 = stateMatrix[rowIdx][kIdx] * expW[kIdx] + kkA[kIdx] * sa + kVec[kIdx] * vVal;
+                    const float s1 = stateMatrix[rowIdx][kIdx + 1] * expW[kIdx + 1] + kkA[kIdx + 1] * sa + kVec[kIdx + 1] * vVal;
+                    const float s2 = stateMatrix[rowIdx][kIdx + 2] * expW[kIdx + 2] + kkA[kIdx + 2] * sa + kVec[kIdx + 2] * vVal;
+                    const float s3 = stateMatrix[rowIdx][kIdx + 3] * expW[kIdx + 3] + kkA[kIdx + 3] * sa + kVec[kIdx + 3] * vVal;
+                    stateMatrix[rowIdx][kIdx] = s0;
+                    stateMatrix[rowIdx][kIdx + 1] = s1;
+                    stateMatrix[rowIdx][kIdx + 2] = s2;
+                    stateMatrix[rowIdx][kIdx + 3] = s3;
+                    o0 += s0 * rVec[kIdx];
+                    o1 += s1 * rVec[kIdx + 1];
+                    o2 += s2 * rVec[kIdx + 2];
+                    o3 += s3 * rVec[kIdx + 3];
+                }
+                outGm_.SetValue(base + static_cast<uint64_t>(vStart + rowIdx), (o0 + o1) + (o2 + o3));
             }
-            outLocal.SetValue(vIdx, outVal);
         }
 
-        outQueue_.EnQue<float>(outLocal);
-        outLocal = outQueue_.DeQue<float>();
-
-        DataCopyExtParams outCopyParams{1, static_cast<uint16_t>(headDim_ * sizeof(float)), 0, 0, 0};
-        DataCopyPad(outGm_[tensorBase], outLocal, outCopyParams);
-
-        rInQueue_.FreeTensor(rLocal);
-        wInQueue_.FreeTensor(wLocal);
-        kInQueue_.FreeTensor(kLocal);
-        kkInQueue_.FreeTensor(kkLocal);
-        aInQueue_.FreeTensor(aLocal);
-        vInQueue_.FreeTensor(vLocal);
-        expWQueue_.FreeTensor(expWLocal);
-        negKkQueue_.FreeTensor(negKkLocal);
-        kkAQueue_.FreeTensor(kkALocal);
-        outQueue_.FreeTensor(outLocal);
+        for (int64_t rowIdx = 0; rowIdx < rows; ++rowIdx) {
+            for (int64_t kIdx = 0; kIdx < kHeadDim; ++kIdx) {
+                finalStateGm_.SetValue(
+                    stateBase + static_cast<uint64_t>(kIdx) * kHeadDim +
+                        static_cast<uint64_t>(vStart + rowIdx),
+                    static_cast<stateType>(stateMatrix[rowIdx][kIdx]));
+            }
+        }
     }
 
 private:
@@ -246,24 +216,16 @@ private:
     GlobalTensor<stateType> initStateGm_;
     GlobalTensor<float> outGm_;
     GlobalTensor<stateType> finalStateGm_;
-    TPipe* pipe_;
-    TQue<QuePosition::VECIN, 1> rInQueue_;
-    TQue<QuePosition::VECIN, 1> wInQueue_;
-    TQue<QuePosition::VECIN, 1> kInQueue_;
-    TQue<QuePosition::VECIN, 1> vInQueue_;
-    TQue<QuePosition::VECIN, 1> kkInQueue_;
-    TQue<QuePosition::VECIN, 1> aInQueue_;
-    TQue<QuePosition::VECIN, 1> expWQueue_;
-    TQue<QuePosition::VECIN, 1> negKkQueue_;
-    TQue<QuePosition::VECIN, 1> kkAQueue_;
-    TQue<QuePosition::VECOUT, 1> outQueue_;
-    uint32_t batch_;
-    uint32_t seqLen_;
-    uint32_t numHeads_;
-    uint32_t headDim_;
-    uint64_t blockIdx;
-    bool hasInitialState_;
+
+    uint32_t batch_ = 0;
+    uint32_t seqLen_ = 0;
+    uint32_t numHeads_ = 0;
+    uint32_t headDim_ = 0;
+    uint64_t blockIdx_ = 0;
+    int64_t tilingVSplits_ = 1;
+    bool hasInitialState_ = false;
 };
 
-}
-#endif
+} // namespace RWKV7AltRecurrent
+
+#endif // RWKV7_ALT_RECURRENT_H

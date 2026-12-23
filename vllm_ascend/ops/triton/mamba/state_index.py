@@ -173,6 +173,7 @@ def _gather_rows_torch(
     has_initial_state: torch.Tensor,
     *,
     output_dtype: torch.dtype | None = None,
+    all_valid: bool = False,
 ) -> torch.Tensor:
     """Torch equivalent of ``_gather_ssm_states_kernel``.
 
@@ -186,12 +187,20 @@ def _gather_rows_torch(
     if idx.numel() == 0:
         return torch.zeros((0, *inner), dtype=out_dtype, device=state.device)
     gathered = state[idx].to(out_dtype)
+    if all_valid:
+        # The caller guarantees every slot already has state (decode), so the
+        # mask pass is a no-op: skip the bool cast, zeros_like and where.
+        return gathered
     valid = has_initial_state.to(torch.bool).reshape((-1,) + (1,) * len(inner))
     return torch.where(valid, gathered, torch.zeros_like(gathered))
 
 
 def _scatter_rows_torch(
-    state: torch.Tensor, indices: torch.Tensor, source: torch.Tensor
+    state: torch.Tensor,
+    indices: torch.Tensor,
+    source: torch.Tensor,
+    *,
+    all_valid: bool = False,
 ) -> None:
     """Torch equivalent of ``_scatter_ssm_states_kernel``.
 
@@ -199,6 +208,12 @@ def _scatter_rows_torch(
     """
     idx = indices.to(torch.int64)
     if idx.numel() == 0:
+        return
+    if all_valid:
+        # Every requested slot is a real one (decode): write straight through and
+        # skip the >=0 mask, the safe-index where, and the read-back of the
+        # previous rows (one GatherV2 plus two SelectV2 per layer per step).
+        state.index_copy_(0, idx, source.to(state.dtype))
         return
     valid = idx >= 0
     safe = torch.where(valid, idx, torch.zeros_like(idx))
@@ -215,6 +230,7 @@ def gather_ssm_states(
     has_initial_state: torch.Tensor,
     *,
     output_dtype: torch.dtype | None = None,
+    all_valid: bool = False,
 ) -> torch.Tensor:
     """Gather selected rows from a state cache with a padded batch stride.
 
@@ -234,7 +250,8 @@ def gather_ssm_states(
 
     if _torch_state_io_enabled():
         return _gather_rows_torch(
-            state, indices, has_initial_state, output_dtype=output_dtype
+            state, indices, has_initial_state,
+            output_dtype=output_dtype, all_valid=all_valid,
         )
 
     output = torch.empty(
@@ -268,6 +285,8 @@ def scatter_ssm_states_(
     state: torch.Tensor,
     indices: torch.Tensor,
     source: torch.Tensor,
+    *,
+    all_valid: bool = False,
 ) -> None:
     """Write dense state rows into selected slots of a padded state cache.
 
@@ -280,7 +299,7 @@ def scatter_ssm_states_(
         _validate_scatter_inputs(state, indices, source)
         _remember_validated(state, indices)
     if _torch_state_io_enabled():
-        _scatter_rows_torch(state, indices, source)
+        _scatter_rows_torch(state, indices, source, all_valid=all_valid)
         return
     if indices.numel() == 0:
         return
@@ -380,6 +399,8 @@ def gather_ssm_states_pair(
     state_b: torch.Tensor,
     indices: torch.Tensor,
     has_initial_state: torch.Tensor,
+    *,
+    all_valid: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather the same slots from two state caches with one launch.
 
@@ -400,9 +421,10 @@ def gather_ssm_states_pair(
 
     if _torch_state_io_enabled():
         return (
-            _gather_rows_torch(state_a, indices, has_initial_state),
+            _gather_rows_torch(state_a, indices, has_initial_state, all_valid=all_valid),
             _gather_rows_torch(
-                state_b, indices, has_initial_state, output_dtype=state_b.dtype
+                state_b, indices, has_initial_state,
+                output_dtype=state_b.dtype, all_valid=all_valid,
             ),
         )
 
@@ -439,6 +461,8 @@ def scatter_ssm_states_pair_(
     indices: torch.Tensor,
     source_a: torch.Tensor,
     source_b: torch.Tensor,
+    *,
+    all_valid: bool = False,
 ) -> None:
     """Write two identically shaped state caches in one launch."""
     if (
@@ -455,8 +479,8 @@ def scatter_ssm_states_pair_(
         _validate_scatter_inputs(state_a, indices, source_a)
         _remember_validated(state_a, indices)
     if _torch_state_io_enabled():
-        _scatter_rows_torch(state_a, indices, source_a)
-        _scatter_rows_torch(state_b, indices, source_b)
+        _scatter_rows_torch(state_a, indices, source_a, all_valid=all_valid)
+        _scatter_rows_torch(state_b, indices, source_b, all_valid=all_valid)
         return
     if indices.numel() == 0:
         return

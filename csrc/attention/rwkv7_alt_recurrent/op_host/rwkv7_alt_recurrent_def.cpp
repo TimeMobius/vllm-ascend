@@ -70,7 +70,12 @@ public:
             .DynamicRankSupportFlag(true)
             .DynamicShapeSupportFlag(true)
             .NeedCheckSupportFlag(false)
+            .PrecisionReduceFlag(true)
+            .ExtendCfgInfo("prebuildPattern.value", "Opaque")
+            .ExtendCfgInfo("coreType.value", "AiCore")
+            .ExtendCfgInfo("jitCompile.flag", "static_false,dynamic_false")
             .ExtendCfgInfo("softsync.flag", "true");
+        this->AICore().AddConfig("ascend310p", aicConfig);
         this->AICore().AddConfig("ascend910b", aicConfig);
         this->AICore().AddConfig("ascend910_93", aicConfig);
         this->AICore().AddConfig("ascend950", aicConfig);
